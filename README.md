@@ -11,68 +11,138 @@ you for making this possible.
 
 ## The in-game menu
 
-Open it at any time by pressing **− and +** together. Every option is in English, Spanish and Brazilian Portuguese.
-Settings are saved to the SD card when the menu closes and kept across restarts.
+Open it at any time by pressing **− and +** together. Switch tabs with **L** and **R**. The menu is in English,
+Spanish, Brazilian Portuguese, French, German and Italian. Settings are saved to the SD card when the menu closes and
+kept across restarts.
 
 ### Graphics
+
+These options are always visible:
 
 - **Preset**: sets every graphics option at once.
   - *Performance*: PS2 resolution (720p docked) with the extras off. Helps reach 60 FPS.
   - *Balanced*: 540p (900p docked), hard shadows, the sliders at their minimum. For 45 FPS.
   - *Quality*: maximum resolution, the other options at their middle, detail distance 1x. For 30 FPS.
-  - *PS3 quality*: everything at its maximum plus the Panda Venom HD textures. For 30 FPS.
-  - *Custom*: your own settings.
-- **Frame cap**: 30, 45 or 60 real frames per second.
-- **Frame generation (LSFG)**: Lossless Scaling frame generation, using your own copy of `Lossless.dll`.
-  - *60 FPS (30 x2)* or *90 FPS (45 x2)*. When the game falls below the target rate, it doubles the real FPS.
-  - 90 FPS only works if the display is set up for a 90 Hz output.
+  - *PS3 quality*: everything at its maximum plus the Panda Venom HD textures. For 30 FPS; some scenes may need
+    overclocking.
+  - *Remaster mode*: everything at its maximum, plus the sophisticated graphics and the Panda Venom HD textures. For
+    30 FPS; needs overclocking or dynamic resolution.
+  - *PS2 graphics*: the game as it looked on PS2. Original resolution (720p docked) and textures, no extras, a light
+    CRT filter and a 4:3 picture.
+  - *Custom*: your own settings. Changing any option after picking a preset switches to Custom.
+- **Field of view**: from −20 % to +40 %. How much of the world the camera takes in. Wider shows more around Wander
+  and costs a little more GPU.
+- **Aspect ratio**: *16:9* is the game's widescreen mode. *4:3* is the original picture, with black bars at the sides.
+- **Contrast**: from −3 to +3.
+  - Positive values give deeper blacks and more contrast in the midtones, without burning the whites.
+  - Negative values give a softer picture with lifted blacks.
+- **Frame generation (LSFG)**: Lossless Scaling frame generation, using your own copy of `Lossless.dll`. When the game
+  falls below the target rate, it doubles the real FPS.
+  - *60 FPS (30 x2)*, *90 FPS (45 x2)* or *120 FPS (60 x2)*.
+  - 90 and 120 FPS only work if the display is set up for a 90 or 120 Hz output.
+- **Frame generation quality**: performance, balanced or quality. Sets the resolution of the motion estimate: higher
+  looks better and costs more GPU.
+- **Frame generation performance mode**: Lossless Scaling's lighter network. Less GPU, slightly less precise. On by
+  default.
 - **Advanced graphics**: shows or hides the options below. The presets set them for you.
-  - **Resolution (handheld)**: Original (the PS2's 448 lines), 540p or 720p. Changes at once.
-  - **Resolution (docked)**: 720p, 900p or 1080p. Above 720p the game is drawn sharper and scaled to the output.
-  - **Dynamic resolution**: lowers the resolution only while the GPU is above 87 %.
-    - The lowest it goes depends on the mode: Quality 80 %, Balanced 70 %, Performance 60 %.
-  - **Upscaling filter**: bilinear or bicubic (sharper). Used when the picture is drawn below the output resolution.
-  - **Anti-aliasing**: FXAA, MSAA 2x, MSAA 4x or MSAA 4x + FXAA.
-    - FXAA is light.
-    - MSAA costs more GPU, especially at high resolutions.
-  - **Sharpening**: low, medium or high. Adaptive sharpening of the final picture, without halos.
-  - **Frame generation quality**: performance, balanced or quality. Sets the resolution of the motion estimate: higher
-    looks better and costs more GPU.
-  - **Frame generation performance mode**: Lossless Scaling's lighter network. Less GPU, slightly less precise. On by
-    default.
-  - **Anisotropic filtering**: sharper ground and walls seen at an angle. Off is as on PS2.
-  - **Texture detail**: high or maximum. Sharper textures in the distance (finer mipmaps). May shimmer a little more.
-  - **Detail distance**: models keep their full detail farther away. 1x is as on PS2. Costs more GPU and CPU.
-  - **HD textures (Panda Venom)**: loads the Panda Venom pack from `sd:/switch/celosia_nx/textures/pandavenom`. Uses
-    more memory.
-  - **Sky bloom**: the glow of the sky and the distance (PS2 effect).
-  - **Motion blur**: the camera's blur when it turns fast (PS2 effect). The scenes' own effects stay.
-  - **Heat haze and water ripple**: the air's shimmer in the fights and the ripple under water (PS2 effect).
-  - **Glow**: the soft glow of the sigils, the lights and the fallen colossi (PS2 effect).
-  - **Depth of field**: the blur of what lies far away, in the scenes that use it (PS2 effect).
-  - **Weak points as on PCSX2**: the colossi's weak points glow at the brightness PCSX2 shows.
-  - **Water reflections**: the world mirrored on the water, rippling (PS2 effect).
-  - **Water refraction**: what lies under the water, seen through it (PS2 effect).
-  - **Shadows**: soft (as on PS2, costs more GPU) or hard.
-  - **Character shadows**: Wander, Agro and the colossi on the ground.
-  - **Sky and background fog**: the PS2's background image behind the fog.
-  - **Reduce colour banding**: a very fine dither for smooth gradients in the sky and the fog.
-  - **Skip empty additive light**: same final colour, saves GPU on glows.
+
+The frame generation options need the LSFG folder (`/switch/celosia_nx/lsfg`) that the installer prepares.
+
+#### Advanced graphics
+
+- **Frame cap**: 30, 45 or 60 real frames per second. At 45, frames last one, one and two refreshes in turn.
+- **Resolution (handheld)**: Original (the PS2's 448 lines), 540p or 720p. Changes at once.
+- **Resolution (docked)**: 720p, 900p or 1080p. Above 720p the game is drawn sharper and scaled to the output.
+- **Dynamic resolution**: lowers the resolution only while the GPU is above 87 %.
+  - The lowest it goes depends on the mode: Quality 80 %, Balanced 70 %, Performance 60 %.
+- **Upscaling filter**: how a picture drawn below the output's resolution is enlarged.
+  - *Bilinear*, or *Bicubic* for a sharper picture.
+  - *FSR 1*: AMD's edge-adaptive upscaling. Cleaner edges, at a little more GPU.
+- **Anti-aliasing**: smooths jagged edges.
+  - *FXAA* is light.
+  - *SMAA* is sharper than FXAA and costs a little more.
+  - *MSAA 2x* and *MSAA 4x* cost more GPU, especially at high resolutions.
+  - *MSAA 4x + FXAA* and *MSAA 4x + SMAA* combine both.
+- **Sharpening**: low, medium or high. Adaptive sharpening of the final picture, without halos.
+- **Anisotropic filtering**: 2x to 16x. Sharper ground and walls seen at an angle. Off is as on PS2.
+- **Texture detail**: PS2, high or maximum. Sharper textures in the distance (finer mipmaps). May shimmer a little
+  more.
+- **Detail distance**: 1x, 1.5x, 2x or 3x. Models keep their full detail farther away, and textures a little too. 1x
+  is as on PS2. Costs more GPU and CPU.
+- **HD textures (Panda Venom)**: loads the Panda Venom pack from `sd:/switch/celosia_nx/textures/pandavenom`. Uses
+  more memory. Changes after restarting the game.
+- **PS2 effects**: the PS2's own effects, redrawn on the Switch. Sky bloom, motion blur, heat haze, glow, depth of
+  field, water reflections and refraction, and the sky and fog.
+- **Sophisticated graphics**: effects beyond the PS2. Ambient occlusion, bounced light, screen reflections, soft
+  cut-out edges, detailed character shadows, very intense light shafts and less colour banding. Costs GPU: turn it
+  on with overclocking or dynamic resolution.
+- **Shadows**: *Soft* (as on PS2, costs more GPU), *Hard* or off.
+- **Character shadows**: Wander, Agro and the colossi on the ground.
+- **Colour grading**:
+  - *PS2*: the original colours.
+  - *Cinematic*: richer contrast, warm light and softer shadows.
+  - *Vivid*: stronger colours.
+- **Soft cut-out edges**: smooth edges on leaves, grass, hair and the colossi's fur. Needs MSAA.
+- **Anisotropic filtering on foliage**: leaves and branches with gaps also get the anisotropic filtering. Turning it
+  off is faster in forests; leaves seen edge-on look a little softer. On by default.
+- **Detailed character shadows**: soft shadows that keep the shape of legs, arms and hair. Needs soft shadows.
+- **Light shafts**: *PS2*, *Intense* or *Very intense*. The sun's shafts through the trees and the clouds, and the
+  shrines' glows.
+- **Reduce colour banding**: a very fine dither for smooth gradients in the sky and the fog.
+- **CRT filter**: *Light* or *Strong*. Scanlines, a phosphor mask and a slightly curved screen, like an old TV. It
+  replaces FXAA and sharpening.
+- **Skip empty additive light**: same final colour, saves GPU on glows.
+
+#### Separate effects
+
+With **Menu > Separate effects** on, *PS2 effects* and *Sophisticated graphics* are replaced by one option for each
+of their parts:
+
+- **Sky bloom**: the bright glow of the sky and the light.
+- **Motion blur**: the blur when the camera turns fast.
+- **Heat haze**: the air that ripples, in the heat and under water.
+- **Glow**: the soft halo around bright things, such as the sigils and the colossi's eyes.
+- **Depth of field**: the far scenery out of focus.
+- **Water reflections**: the world mirrored in the water.
+- **Water refraction**: what is under the water, seen through it.
+- **Sky and fog**: the far scenery fading into the sky (the PS2's fog).
+- **Ambient occlusion**: soft shadows in corners and under things. Costs GPU.
+- **Bounced light**: light and colour bouncing off nearby surfaces. Costs GPU.
+- **Screen reflections**: shiny surfaces reflect what is on screen. Costs GPU.
+
+#### Separate profiles per mode
+
+With **Menu > Separate profiles per mode** on, handheld and docked each keep their own preset and advanced graphics.
+The Graphics tab then shows the docked copy of every option after the handheld one. Docking or undocking the console
+switches profile at once.
 
 ### Cheats
 
 - **Infinite health**: Wander's health stays full.
 - **Infinite grip**: the grip gauge never runs out.
 - **All items**: every item unlocked and equipped (masks, cloaks, arrows, maps).
+- **All items equipped**: every item unlocked and worn at once.
 - **Story skip to colossus 15**: with it on, press **R1 + Down** in the game. The story jumps ahead and colossus 15
   becomes the next one; the earlier colossi count as beaten.
 - **Story skip to colossus 16**: the same with **R1 + Left**, for colossus 16.
+- **Colossi with half health**: each stab on a weak point does twice the damage.
+- **Agro x2 speed**: Agro gallops twice as fast.
+
+The cheats are not available while hard mode is on.
+
+### Extras
+
+- **Hard mode**: half health, grip spent 1.16 times faster, 30 % less damage to the colossi, and health refills more
+  slowly. Once on, it stays on until you save the game.
+- **One hit**: any damage kills Wander.
+- **Agro always near**: whistle and Agro appears a few steps from Wander, wherever he was.
+- **Mirror mode**: the whole world mirrored left to right, the controls too. The menus and the HUD stay as they are.
 
 ### States
 
 Full save states, kept on the SD card.
 
-- **Slot**: picks the slot.
+- **Slot**: picks one of the three slots.
 - **Save state**: saves the whole game to the SD. Your memory card saves are not touched.
 - **Load state**: returns to the state saved in that slot.
 
@@ -88,9 +158,21 @@ States saved with older builds still load in newer ones.
   - X resets the camera.
   - Y takes a photo, saved to `/switch/celosia_nx/Modo foto`.
   - \+ goes back to the game.
-- **Language**: Console (the Switch's language), English, Spanish or Portuguese.
+- **Separate effects**: shows each part of the PS2 effects and of the sophisticated graphics as its own option (see
+  above).
+- **Separate profiles per mode**: one graphics profile for handheld and another for docked (see above).
+- **Language**: the menu's language. *Console* follows the Switch's language, or English if it is not one of these.
+  English, Spanish, Brazilian Portuguese, French, German or Italian.
+- **Game language**: the game's own text and menus, in English, French, German, Spanish or Italian.
+  - *Same as the menu* uses the menu's language (English for Portuguese).
+  - Each part changes the next time it loads (an area, a menu, a scene). Restart the game to change everything at
+    once.
+  - Needs the language pack (`/switch/celosia_nx/assets/LANG.PAK`), made from the European disc. Without it the game
+    stays in English.
 - **Switch button layout**: swaps A with B and X with Y in the game, so you confirm with A as on the Switch. The menu
   and photo mode keep their own buttons.
+- **Invert camera X axis**: moving the right stick left or right turns the camera the other way.
+- **Invert camera Y axis**: moving the right stick up or down moves the camera the other way.
 - **4-core boost**: moves the helper threads (models, textures, disc, audio, logs, presentation) to the fourth core.
   Only usable if your forwarder was created with 4 cores.
 - **Save settings**: writes every setting to the SD now. This also happens whenever the menu closes.
@@ -121,7 +203,8 @@ The port itself (`celosia_nx.nro`) is always included in the ZIP. A full ZIP wit
 ## Performance
 
 celosia nx never raises the clocks on its own to hide performance problems. The only clock it requests is the GPU's:
-384 MHz normally, and 460.8 MHz while frame generation, the Panda Venom textures or the PS3 quality preset is on.
+384 MHz normally, and 460.8 MHz while frame generation, the Panda Venom textures, the PS3 quality preset or the
+remaster mode is on.
 
 The CPU clock is up to you, through your overclocking tool:
 
@@ -131,7 +214,8 @@ The CPU clock is up to you, through your overclocking tool:
 | 60 FPS | at least 1581 MHz |
 
 - **HD textures**: running the RAM at 1600 MHz helps when the Panda Venom textures are on.
-- **Frame generation at 90 FPS (45 x2)**: raise everything to the maximum of Horizon OC's default profile.
+- **Frame generation at 90 FPS (45 x2) or 120 FPS (60 x2)**: raise everything to the maximum of Horizon OC's default
+  profile.
 
 ## Credits
 
@@ -143,6 +227,12 @@ celosia nx is built on these projects. Thank you to all of their authors.
   [deko3d](https://github.com/devkitPro/deko3d) and [uam](https://github.com/devkitPro/uam), the shader compiler.
 - **lsfg-deko3d** by **[NaGaa95](https://github.com/NaGaa95)**, from [Cemu-nx](https://github.com/NaGaa95/Cemu-nx): Lossless Scaling frame generation on
   deko3d.
+- **[AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR)**: the FSR 1 upscaling
+  filter, through the deko3d port in
+  [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) by ChanseyIsTheBest, whose
+  patched `uam` compiles it.
+- **[SMAA](https://github.com/iryoku/smaa)** by Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro and
+  Diego Gutierrez: the SMAA anti-aliasing.
 - **[SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross)**: shader translation for the LSFG preparation.
 - **[Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/)**: the frame generation itself.
   You need your own copy.

@@ -162,8 +162,16 @@ void DekoBackend::bloomQuad(int mode,uint32_t source,uint32_t second,const float
         depthState.stencilFrontCompareOp=depthState.stencilBackCompareOp=DkCompareOp_NotEqual;
         depthState.stencilFrontPassOp=depthState.stencilBackPassOp=DkStencilOp_Zero;
     }
+    if(quadStencil214){ // v214: SMAA's edge stencil
+        depthState.stencilTestEnable=true;
+        depthState.stencilFrontCompareOp=depthState.stencilBackCompareOp=quadStencil214==1?DkCompareOp_Always:DkCompareOp_Equal;
+        depthState.stencilFrontPassOp=depthState.stencilBackPassOp=quadStencil214==1?DkStencilOp_Replace:DkStencilOp_Keep;
+        depthState.stencilFrontFailOp=depthState.stencilBackFailOp=DkStencilOp_Keep;
+        depthState.stencilFrontDepthFailOp=depthState.stencilBackDepthFailOp=DkStencilOp_Keep;
+    }
     dkCmdBufBindDepthStencilState(commands,&depthState);
     if(stencil)dkCmdBufSetStencil(commands,DkFace_FrontAndBack,0xFF,0,0xFF);
+    if(quadStencil214)dkCmdBufSetStencil(commands,DkFace_FrontAndBack,0xFF,1,0xFF);
     // v130: the blended quads keep the picture's alpha by their alpha factors (Zero, One: dst.a exactly)
     // and write all four channels: an RGB-only mask made the compressed target's writes read-modify-write
     // (v129 capture: composite 0.90 ms, darken 0.77 ms, a plain full-screen pass ~0.2 ms).
@@ -194,8 +202,42 @@ void DekoBackend::bloomQuad(int mode,uint32_t source,uint32_t second,const float
     dkCmdBufDraw(commands,DkPrimitive_Triangles,3,1,0,0);
     boundFragment=-1;boundDepth=boundMask=boundBlend=-1;boundHandleValid=false;
 }
+// v194: SMAA 1x on the resolved scene (sceneSlot) into smaaOut: edges (cleared, the pass discards where there is
+// none), blending weights (cleared; the area and search textures on bindings 1 and 2), neighbourhood blending. Each
+// a full-target quad through bloomQuad with smaa.frag.glsl's pass as the override; u.params = the scene's metrics.
+void DekoBackend::runSmaa(){
+    markSegment(GpuSegment::Smaa); // v213
+    const auto none=DescriptorSlots::None;
+    const float metrics[4]{1.0f/float(rw),1.0f/float(rh),float(rw),float(rh)};
+    const DkShader *saved=quadShaderOverride;
+    tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+    const bool marked=smaaStencil!=nullptr; // v214
+    bindTarget(smaaEdges->image,marked?&smaaStencil->image:nullptr,rw,rh);
+    dkCmdBufClearColorFloat(commands,0,DkColorMask_RGBA,0,0,0,0);
+    if(marked)dkCmdBufClearDepthStencil(commands,true,1,0xFF,0);
+    quadShaderOverride=&smaaShader[0]->shader;
+    quadStencil214=marked?1:0;
+    bloomQuad(0,sceneSlot,none,metrics,nullptr,0,-1.0f);
+    tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+    bindTarget(smaaWeights->image,marked?&smaaStencil->image:nullptr,rw,rh);
+    dkCmdBufClearColorFloat(commands,0,DkColorMask_RGBA,0,0,0,0);
+    dkCmdBufBindTexture(commands,DkStage_Fragment,2,dkMakeTextureHandle(smaaSearch->slot,3));
+    quadShaderOverride=&smaaShader[1]->shader;
+    quadStencil214=marked?2:0;
+    bloomQuad(0,smaaEdgesSlot,smaaArea->slot,metrics,nullptr,0,-1.0f);
+    quadStencil214=0;
+    tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+    bindTarget(smaaOut->image,nullptr,rw,rh);
+    quadShaderOverride=&smaaShader[2]->shader;
+    bloomQuad(0,sceneSlot,smaaWeightsSlot,metrics,nullptr,0,-1.0f);
+    tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+    quadShaderOverride=saved;
+    dkCmdBufBindTexture(commands,DkStage_Fragment,1,dkMakeTextureHandle(bgSmallSlot,3)); // as runBloom leaves it
+    ++lastSmaaRuns;
+}
 // The bloom at its layer (GL doBloom's GS chain, same-frame), then the picture rebound.
 void DekoBackend::runBloom(int slot){
+    markSegment(GpuSegment::Bloom); // v213
     if(diagBloom==2)return;
     const auto none=DescriptorSlots::None;
     float dt=1.0f;
@@ -243,6 +285,7 @@ void DekoBackend::runBloom(int slot){
 // frame before its first draw; then the picture rebound. False when the picture is the output image itself
 // (no separate scene image to read): those draws are left out, as before v176.
 bool DekoBackend::makeScreenCopy(int slot,uint32_t use){
+    markSegment(GpuSegment::Copy); // v213
     if(screenCopyMade && screenCopyUse==use)return true;
     screenCopyUse=use;
     const uint32_t source=sceneReadSlot(slot); // v177: the output image too (no separate scene)
@@ -269,6 +312,7 @@ bool DekoBackend::makeScreenCopy(int slot,uint32_t use){
 // v178: GL's mirror pass: the reflectionSource draws (not the sky's under the fog, as GL's pass) into the
 // 256 x 256 mirror on a depth of its own, cleared to the fog colour (reflectionBegin); then the picture rebound.
 bool DekoBackend::drawMirror(int slot,const std::vector<Draw> &all){
+    markSegment(GpuSegment::Mirror); // v213
     if(!mirror || !mirrorDepth)return false;
     tcBarrier(DkBarrier_Fragments,0);
     bindTarget(mirror->image,&mirrorDepth->image,256,256);
@@ -328,7 +372,7 @@ bool DekoBackend::ensureGlowTargets(){
         if(glowSlot==DescriptorSlots::None || glowSmallSlot[3]==DescriptorSlots::None)throw std::runtime_error("no descriptor slot");
         const DkMsMode ms=msaa>=4?DkMsMode_4x:msaa>=2?DkMsMode_2x:DkMsMode_1x;
         glowMs=std::make_shared<Image>(device,rw,rh,DkImageFormat_RGBA8_Unorm,DkImageFlags_UsageRender|targetFlags,allocationBudget,1,
-            std::shared_ptr<BufferPool>{},ms);
+            std::shared_ptr<BufferPool>{},ms,false,msType); // v191b: as the scene
         if(msaa>1)glowResolved=std::make_shared<Image>(device,rw,rh,DkImageFormat_RGBA8_Unorm,DkImageFlags_UsageRender,allocationBudget);
         const auto view=(msaa>1?glowResolved:glowMs)->view();
         dkImageDescriptorInitialize(imageDescriptors->entries()+glowSlot,&view,false,false);
@@ -348,6 +392,7 @@ bool DekoBackend::ensureGlowTargets(){
 // v177: GL doBlur: the picture so far laid over itself `steps` times, turned, scaled and moved by
 // (steps - i) / steps of the blur, at alpha 1 / (i + 1) (QuadBlend::Over), from a copy taken before.
 void DekoBackend::runBlur(const ScreenBlur &b,int slot){
+    markSegment(GpuSegment::Blur); // v213
     if(b.steps<=0 || !effectsShader){++lastEffectDrops;return;}
     const auto none=DescriptorSlots::None;
     uint32_t source=none;
@@ -392,6 +437,7 @@ void DekoBackend::runBlur(const ScreenBlur &b,int slot){
 // `slices` passes: pass i where the GS Z is at most focusZ >> i (a quad at that depth, tested), alpha
 // (i + 1) / slices; the passes' product is GL's single-pass keep.
 void DekoBackend::runDof(int slot){
+    markSegment(GpuSegment::Blur); // v213
     const uint32_t source=sceneReadSlot(slot);
     if(!effectsShader || source==DescriptorSlots::None || !screenCopy || !(dof.zB>0.0f) || dof.slices<=0){++lastEffectDrops;return;}
     const auto none=DescriptorSlots::None;
@@ -436,6 +482,7 @@ bool DekoBackend::beginGlow(){
 // ... then reduced to 256, 128, 64 and blurred (GL buildGlow's reductions, mode 13 with their half-texel
 // shifts), and laid over the picture sharp (amountA) and blurred (amountB) in the tint (mode 14, Over).
 void DekoBackend::endGlow(int slot){
+    markSegment(GpuSegment::Glow); // v213
     const auto none=DescriptorSlots::None;
     tcBarrier(DkBarrier_Fragments,0);
     if(msaa>1){const auto from=glowMs->view(),to=glowResolved->view();tcFlush();dkCmdBufResolveImage(commands,&from,&to);}
@@ -479,6 +526,191 @@ void DekoBackend::endGlow(int slot){
 // GPU work reads the old ones), their descriptors rewritten in their slots.
 // v151: the swapchain rebuilt at width x height: the queue idle (no presented image still in use by
 // this process's commands), every frame's fence waited, then the scene's targets for the new scale.
+// v191: the world camera's projection from a 3D draw's clip matrix (P x V x M, column-major, M uniformly scaled):
+// row 3 is the view's forward axis x s (s: the clip's units per model unit), rows 0 and 1 are fx, fy times the
+// right / up axes plus cx, cy times row 3. ndc = (fx X + cx w) / w, with X in the units of w (the depth's).
+static bool projectionOf(const float *m,float out[4]){
+    const auto at=[&](int r,int c){return double(m[c*4+r]);};
+    double f[3]{at(3,0),at(3,1),at(3,2)};
+    const double s=std::sqrt(f[0]*f[0]+f[1]*f[1]+f[2]*f[2]);
+    if(!(s>1e-9))return false;
+    for(double &v:f)v/=s;
+    for(int row=0;row<2;++row){
+        double v[3]{at(row,0),at(row,1),at(row,2)};
+        const double c=v[0]*f[0]+v[1]*f[1]+v[2]*f[2];
+        for(int k=0;k<3;++k)v[k]-=c*f[k];
+        out[row]=float(std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2])/s);out[row+2]=float(c/s);
+    }
+    return out[0]>1e-3f && out[1]>1e-3f && std::isfinite(out[0]) && std::isfinite(out[1]);
+}
+// v191 RTX-like lighting (light.frag.glsl). The depth sampled through its own descriptor (its depth plane).
+void DekoBackend::describeDepth(){
+    if(depthReadSlot==DescriptorSlots::None || !depth)return;
+    DkImageView view=depth->view();view.dsSource=DkDsSource_Depth;
+    dkImageDescriptorInitialize(imageDescriptors->entries()+depthReadSlot,&view,false,false);
+}
+// v228: FSR 1's EASU target at the output's size (made at the first frame that needs it; dropped by the target
+// rebuild above, which waits every frame's fence, so a size change never frees it under the GPU).
+bool DekoBackend::ensureFsrTarget(){
+    if(fsrOut)return fsrOutW==ow && fsrOutH==oh;
+    if(fsrFailed)return false;
+    try{
+        if(fsrOutSlot==DescriptorSlots::None)fsrOutSlot=imageDescriptors->slots.acquire();
+        if(fsrOutSlot==DescriptorSlots::None)throw std::runtime_error("no descriptor slot");
+        fsrOut=std::make_shared<Image>(device,ow,oh,DkImageFormat_RGBA8_Unorm,DkImageFlags_UsageRender,allocationBudget);
+        const auto v=fsrOut->view();
+        dkImageDescriptorInitialize(imageDescriptors->entries()+fsrOutSlot,&v,false,false);
+        fsrOutW=ow;fsrOutH=oh;
+        std::fprintf(stderr,"[fsr228] EASU target %ux%u\n",ow,oh);
+        return true;
+    }catch(const std::exception &e){
+        fsrOut.reset();fsrFailed=true;std::fprintf(stderr,"[fsr228] EASU target not made: %s\n",e.what());return false;
+    }
+}
+bool DekoBackend::ensureLightTargets(){
+    if(lightA && lightB)return true;
+    if(lightFailed)return false;
+    try{
+        if(lightASlot==DescriptorSlots::None)lightASlot=imageDescriptors->slots.acquire();
+        if(lightBSlot==DescriptorSlots::None)lightBSlot=imageDescriptors->slots.acquire();
+        if(lightASlot==DescriptorSlots::None || lightBSlot==DescriptorSlots::None)throw std::runtime_error("no descriptor slot");
+        const uint32_t hw=std::max(1u,(rw+1)/2),hh=std::max(1u,(rh+1)/2);
+        lightA=std::make_shared<Image>(device,hw,hh,DkImageFormat_RGBA16_Float,DkImageFlags_UsageRender,allocationBudget);
+        lightB=std::make_shared<Image>(device,hw,hh,DkImageFormat_RGBA16_Float,DkImageFlags_UsageRender,allocationBudget);
+        const auto a=lightA->view(),b=lightB->view();
+        dkImageDescriptorInitialize(imageDescriptors->entries()+lightASlot,&a,false,false);
+        dkImageDescriptorInitialize(imageDescriptors->entries()+lightBSlot,&b,false,false);
+        std::fprintf(stderr,"[light191] targets %ux%u (scene %ux%u msaa %u)\n",hw,hh,rw,rh,msaa);
+        // v213: the depth copy (only with MSAA; a failure leaves the passes reading the multisampled depth)
+        lightDepth.reset();lightHalf.reset();lightColour.reset();
+        // v215: made with or without MSAA (the passes always read the copies), and the half-size view depth;
+        // v221: and the picture's even texels at half size (RGBA8, as the picture)
+        if(!lightDepthFailed){
+            try{
+                if(lightDepthSlot==DescriptorSlots::None)lightDepthSlot=imageDescriptors->slots.acquire();
+                if(lightHalfSlot==DescriptorSlots::None)lightHalfSlot=imageDescriptors->slots.acquire();
+                if(lightColourSlot==DescriptorSlots::None)lightColourSlot=imageDescriptors->slots.acquire();
+                if(lightDepthSlot==DescriptorSlots::None || lightHalfSlot==DescriptorSlots::None || lightColourSlot==DescriptorSlots::None)
+                    throw std::runtime_error("no descriptor slot");
+                lightDepth=std::make_shared<Image>(device,rw,rh,DkImageFormat_R32_Float,DkImageFlags_UsageRender,allocationBudget);
+                lightHalf=std::make_shared<Image>(device,hw,hh,DkImageFormat_R32_Float,DkImageFlags_UsageRender,allocationBudget);
+                lightColour=std::make_shared<Image>(device,hw,hh,DkImageFormat_RGBA8_Unorm,DkImageFlags_UsageRender,allocationBudget);
+                const auto v=lightDepth->view(),vh=lightHalf->view(),vc=lightColour->view();
+                dkImageDescriptorInitialize(imageDescriptors->entries()+lightDepthSlot,&v,false,false);
+                dkImageDescriptorInitialize(imageDescriptors->entries()+lightHalfSlot,&vh,false,false);
+                dkImageDescriptorInitialize(imageDescriptors->entries()+lightColourSlot,&vc,false,false);
+                std::fprintf(stderr,"[light213] depth copy %ux%u R32F (+ half depth, half colour)\n",rw,rh);
+            }catch(const std::exception &e){
+                lightDepth.reset();lightHalf.reset();lightColour.reset();lightDepthFailed=true;
+                std::fprintf(stderr,"[light213] depth copy not made: %s\n",e.what());
+            }
+        }
+        return true;
+    }catch(const std::exception &e){
+        std::fprintf(stderr,"[light191] targets not made: %s\n",e.what());
+        lightA.reset();lightB.reset();lightFailed=true;return false;
+    }
+}
+// One full-target pass of light.frag.glsl (mode in alpha.x): texture 0 `source`, texture 1 the depth; no depth
+// test; composite: picture x src.a + src.rgb (One, SrcAlpha), alpha kept. Leaves every cached binding invalid.
+void DekoBackend::lightQuad(int mode,uint32_t source,const Material &material,bool composite,bool plainDepth){
+    const bool msDepth=msaa>1 && !plainDepth;
+    const DkShader *fragmentPass=msDepth?&lightMsShader->shader:&lightShader->shader;
+    {   // v216: the pass's own build when there is one (the same arithmetic, fewer registers)
+        // v220: CELOSIA_DIAG_AO_FULL220=1 runs mode 30 as before v220 (the occlusion's taps on the full-size depth)
+        static const bool aoFull220=std::getenv("CELOSIA_DIAG_AO_FULL220")!=nullptr;
+        // v221: CELOSIA_DIAG_FULL_COLOUR221=1 runs mode 30 as v220 (albedo and bounce read from the full picture)
+        static const bool fullColour221=std::getenv("CELOSIA_DIAG_FULL_COLOUR221")!=nullptr;
+        int index=-1;
+        if(msDepth)index=mode==33?5:-1;
+        else if(mode==30)index=aoFull220?6:fullColour221?7:0;
+        else if(mode>=31 && mode<=34)index=mode-30;
+        if(index>=0 && lightPassShaders[index])fragmentPass=&lightPassShaders[index]->shader;
+    }
+    const DkShader *shaders[]{&vertexShader->shader,fragmentPass};
+    dkCmdBufBindShaders(commands,DkStageFlag_GraphicsMask,shaders,2);
+    DkDepthStencilState depthState;dkDepthStencilStateDefaults(&depthState);
+    depthState.depthTestEnable=false;depthState.depthWriteEnable=false;
+    dkCmdBufBindDepthStencilState(commands,&depthState);
+    DkColorWriteState write;dkColorWriteStateDefaults(&write);
+    dkCmdBufBindColorWriteState(commands,&write);
+    DkColorState colourState;dkColorStateDefaults(&colourState);colourState.blendEnableMask=composite?1:0;
+    dkCmdBufBindColorState(commands,&colourState);
+    if(composite){
+        DkBlendState blend;dkBlendStateDefaults(&blend);
+        dkBlendStateSetFactors(&blend,DkBlendFactor_One,DkBlendFactor_SrcAlpha,DkBlendFactor_Zero,DkBlendFactor_One);
+        dkCmdBufBindBlendState(commands,0,&blend);
+    }
+    Material m=material;m.alpha[0]=float(mode);
+    pushMaterial(m);
+    const auto set=imageDescriptors->storage->gpu();
+    if(boundImages!=set){dkCmdBufBindImageDescriptorSet(commands,set,ImageDescriptorSlots);boundImages=set;++lastDescriptorSetBinds;}
+    dkCmdBufBindTexture(commands,DkStage_Fragment,0,dkMakeTextureHandle(source,3));
+    dkCmdBufBindTexture(commands,DkStage_Fragment,1,dkMakeTextureHandle(plainDepth?lightDepthSlot:depthReadSlot,3));
+    if(plainDepth && lightHalf)dkCmdBufBindTexture(commands,DkStage_Fragment,2,dkMakeTextureHandle(lightHalfSlot,3)); // v215
+    if(plainDepth && lightColour)dkCmdBufBindTexture(commands,DkStage_Fragment,3,dkMakeTextureHandle(lightColourSlot,3)); // v221
+    bindVtxFormat(0);dkCmdBufBindVtxBuffer(commands,0,shadowTriangle->gpu(),3*sizeof(Vertex));
+    dkCmdBufDraw(commands,DkPrimitive_Triangles,3,1,0,0);
+    boundFragment=-1;boundDepth=boundMask=boundBlend=-1;boundHandleValid=false;
+}
+// The lighting over the 3D world drawn so far: the picture (resolved) and its depth read at half size (mode 30),
+// blurred (32), laid over the picture (31); then the picture and its depth bound again for the draws after.
+// projection: fx, fy, cx, cy of the world's camera (projectionOf).
+void DekoBackend::runLighting(int slot,const float projection[4]){
+    markSegment(GpuSegment::Light); // v213
+    if(!(msaa>1?lightMsShader:lightShader) || depthReadSlot==DescriptorSlots::None || (msaa>1 && !lightTargets) || !ensureLightTargets()){++lastLightDrops;return;}
+    const uint32_t source=sceneReadSlot(slot);
+    if(source==DescriptorSlots::None){++lastLightDrops;return;}
+    tcBarrier(DkBarrier_Fragments,0);
+    if(msaa>1){const auto from=scene->view(),to=sceneResolved->view();tcFlush();dkCmdBufResolveImage(commands,&from,&to);}
+    tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+    const uint32_t hw=std::max(1u,(rw+1)/2),hh=std::max(1u,(rh+1)/2);
+    Material m{};for(unsigned i=0;i<4;++i)m.clip[i*5]=1;
+    std::copy_n(projection,4,m.directions);
+    m.directions[4]=fog.start;m.directions[5]=fog.width;m.directions[6]=fog.enabled && fog.width>0.0f?1.0f:0.0f;
+    // v191b (user: the lighting hardly shows): stronger and wider (v191: 1.0, 0.6, 0.45, 0.8 m).
+    // v210 (Menu > Separate effects): each part on its own (0: left out).
+    const auto &lightParts=celosia::live::settings();
+    m.directions[8]=lightParts.lightAO.load(std::memory_order_relaxed)?1.7f:0.0f;      // occlusion
+    m.directions[9]=lightParts.lightBounce.load(std::memory_order_relaxed)?1.1f:0.0f;  // bounced light
+    m.directions[10]=lightParts.lightSSR.load(std::memory_order_relaxed)?0.75f:0.0f;   // reflection (x the Fresnel term: mostly at grazing angles)
+    m.directions[11]=1.6f;  // radius (m)
+    m.directions[12]=float(rw);m.directions[13]=float(rh);m.directions[14]=float(hw);m.directions[15]=float(hh);
+    m.params[2]=1.0f/float(hw);m.params[3]=1.0f/float(hh);
+    // v213: the depth copied once (sample 0, exact) and read single-sampled by the three passes; v215: and the view
+    // depth at half size from it (mode 34). Without the copies (allocation failed) the lighting is left out.
+    if(!lightDepth || !lightHalf || !lightColour){++lastLightDrops;return;}
+    const bool plain=true;
+    {
+        Material c=m;c.params[2]=1.0f/float(rw);c.params[3]=1.0f/float(rh);
+        bindTarget(lightDepth->image,nullptr,rw,rh);
+        lightQuad(33,source,c,false);
+        tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+        bindTarget(lightHalf->image,nullptr,hw,hh);
+        { // v222: two targets: the half-size view depth and the picture's even texels (v221's mode 37 pass)
+            DkImageView depthHalf,colourHalf;dkImageViewDefaults(&depthHalf,&lightHalf->image);dkImageViewDefaults(&colourHalf,&lightColour->image);
+            const DkImageView *targets[]{&depthHalf,&colourHalf};
+            dkCmdBufBindRenderTargets(commands,targets,2,nullptr);
+        }
+        lightQuad(34,source,m,false,true);
+        tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+    }
+    bindTarget(lightA->image,nullptr,hw,hh);
+    markSegment(GpuSegment::LightAO); // v214
+    lightQuad(30,source,m,false,plain);
+    tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+    bindTarget(lightB->image,nullptr,hw,hh);
+    markSegment(GpuSegment::LightBlur); // v214
+    lightQuad(32,lightASlot,m,false,plain);
+    tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+    m.params[2]=1.0f/float(rw);m.params[3]=1.0f/float(rh);
+    bindTarget(sceneImage(slot),nullptr,rw,rh);
+    markSegment(GpuSegment::LightApply); // v214
+    lightQuad(31,lightBSlot,m,true,plain);
+    bindTarget(sceneImage(slot),&depth->image,rw,rh);
+    dkCmdBufBindTexture(commands,DkStage_Fragment,1,dkMakeTextureHandle(bgSmallSlot,3)); // as runDof: the draws' texture 1
+    ++lastLights;
+}
 void DekoBackend::resizeOutput(uint32_t width,uint32_t height){
     presentDrain(); // v164
     for(auto &f:frames)
@@ -497,10 +729,20 @@ void DekoBackend::resizeScene(uint32_t width,uint32_t height,uint32_t samples,bo
     const DkMsMode ms=msaa>=4?DkMsMode_4x:msaa>=2?DkMsMode_2x:DkMsMode_1x;
     scene.reset();sceneResolved.reset();bloomMaskMs.reset();depth.reset();
     fullCopy.reset();glowMs.reset();glowResolved.reset();blurFailed=glowFailed=false; // v177 (made again on use)
-    depth=std::make_shared<Image>(device,rw,rh,DkImageFormat_ZF32_X24S8,DkImageFlags_UsageRender|targetFlags,allocationBudget,1,
-        std::shared_ptr<BufferPool>{},ms);
+    // v191b (user's capture: MSAA broke the picture with the lighting on): with the lighting on, the multisampled
+    // targets are made as deko3d wants them (2DMS, all alike) and the depth uncompressed (a compressed
+    // multisampled depth cannot be read as a texture); with it off, exactly as before v191 (2D, compressed).
+    lightTargets=msaa>1 && celosia::live::settings().lighting.load(std::memory_order_relaxed);
+    msType=lightTargets?DkImageType_2DMS:DkImageType_2D;
+    // v214 (effects optimisation; v213 diagnosis ZCOMP213 measured GPU 47 -> 39 ms in the cinematic, picture alike):
+    // the multisampled depth kept compressed with the lighting too, read as 2DMS (v191b made it uncompressed, but
+    // the broken picture then was the 2D type, not the compression). CELOSIA_DIAG_NO_ZCOMP214=1 reverts.
+    static const bool zcomp=std::getenv("CELOSIA_DIAG_NO_ZCOMP214")==nullptr;
+    depth=std::make_shared<Image>(device,rw,rh,DkImageFormat_ZF32_X24S8,DkImageFlags_UsageRender|(lightTargets && !zcomp?0u:targetFlags),allocationBudget,1,
+        std::shared_ptr<BufferPool>{},ms,false,msType);
+    describeDepth();lightA.reset();lightB.reset();lightDepth.reset(); // v213
     if(msaa>1)bloomMaskMs=std::make_shared<Image>(device,rw,rh,maskFormatNow,DkImageFlags_UsageRender,allocationBudget,1,
-        std::shared_ptr<BufferPool>{},ms);
+        std::shared_ptr<BufferPool>{},ms,false,msType);
     const auto describe=[&](const std::shared_ptr<Image> &image,uint32_t slot){
         const auto view=image->view();
         dkImageDescriptorInitialize(imageDescriptors->entries()+slot,&view,false,false);
@@ -513,15 +755,38 @@ void DekoBackend::resizeScene(uint32_t width,uint32_t height,uint32_t samples,bo
     }
     if(separate){
         scene=std::make_shared<Image>(device,rw,rh,DkImageFormat_RGBA8_Unorm,DkImageFlags_UsageRender|targetFlags,allocationBudget,1,
-            std::shared_ptr<BufferPool>{},ms);
+            std::shared_ptr<BufferPool>{},ms,false,msType);
         if(msaa>1){
             sceneResolved=std::make_shared<Image>(device,rw,rh,DkImageFormat_RGBA8_Unorm,DkImageFlags_UsageRender,allocationBudget);
             describe(sceneResolved,sceneSlot);
         }else describe(scene,sceneSlot);
     }
+    // v194: SMAA's targets at the scene's size while the option is on (the edges two channels, the weights and the
+    // picture RGBA8); a failed allocation leaves it off (logged).
+    smaaEdges.reset();smaaWeights.reset();smaaOut.reset();smaaStencil.reset();smaaOn=false;
+    smaaRequested=celosia::live::settings().smaa.load(std::memory_order_relaxed);
+    if(separate && smaaRequested && smaaShader[2] && smaaArea && smaaSearch){
+        try{
+            smaaEdges=std::make_shared<Image>(device,rw,rh,DkImageFormat_RG8_Unorm,DkImageFlags_UsageRender,allocationBudget);
+            smaaWeights=std::make_shared<Image>(device,rw,rh,DkImageFormat_RGBA8_Unorm,DkImageFlags_UsageRender,allocationBudget);
+            smaaOut=std::make_shared<Image>(device,rw,rh,DkImageFormat_RGBA8_Unorm,DkImageFlags_UsageRender,allocationBudget);
+            describe(smaaEdges,smaaEdgesSlot);describe(smaaWeights,smaaWeightsSlot);describe(smaaOut,smaaOutSlot);
+            smaaOn=true;
+            // v214: the edge stencil (CELOSIA_DIAG_NO_SMAA_STENCIL214=1: every pixel weighed as before)
+            static const bool noMark=std::getenv("CELOSIA_DIAG_NO_SMAA_STENCIL214")!=nullptr;
+            if(!noMark){
+                try{smaaStencil=std::make_shared<Image>(device,rw,rh,DkImageFormat_Z24S8,DkImageFlags_UsageRender|targetFlags,allocationBudget);}
+                catch(const std::exception &e){smaaStencil.reset();std::fprintf(stderr,"[smaa214] stencil not made: %s\n",e.what());}
+            }
+        }catch(const std::exception &e){
+            smaaEdges.reset();smaaWeights.reset();smaaOut.reset();
+            std::fprintf(stderr,"[smaa] targets %ux%u failed (%s): off\n",rw,rh,e.what());
+        }
+    }
     // v160: the compute post's output and its 16 constant sets (FXAA x 4 sharpening levels x debanding),
     // written here, every frame's fence waited above.
     postOut.reset();
+    fsrOut.reset();fsrOutW=fsrOutH=0; // v228: made again at its first use (the output's size)
     if(separate && rw==ow && rh==oh && postComputeShader && postConstants && postOutSlot!=DescriptorSlots::None && postOutTexSlot!=DescriptorSlots::None){
         postOut=std::make_shared<Image>(device,ow,oh,DkImageFormat_RGBA8_Unorm,DkImageFlags_UsageLoadStore,allocationBudget);
         const auto view=postOut->view();
@@ -534,18 +799,23 @@ void DekoBackend::resizeScene(uint32_t width,uint32_t height,uint32_t samples,bo
             c[4]=1.0f/float(rw);c[5]=1.0f/float(rh);c[6]=c[7]=0.0f;
         }
     }
-    bloomHistory=false;
-    std::fprintf(stderr,"[resolution] scene %ux%u msaa %u post %d (output %ux%u)\n",rw,rh,msaa,int(postOn),ow,oh);
+    // v189 (the user: the bloom built itself up again at every change of resolution): its history kept. The
+    // chain (256 / 128 / 64) does not depend on the scene's size, so the last frame's blur stays valid; before,
+    // bloomHistory=false here started the temporal mix again from nothing at each dynamic-resolution step.
+    std::fprintf(stderr,"[resolution] scene %ux%u msaa %u post %d smaa %d (output %ux%u)\n",rw,rh,msaa,int(postOn),int(smaaOn),ow,oh);
 }
-void DekoBackend::bindSamples(bool multi){
-    if(samplesBound && multi==(boundSamplesMulti!=0))return;
+void DekoBackend::bindSamples(bool multi,bool coverage){
+    // boundSamplesMulti: 0 single, 1 multisampled, 2 multisampled with alpha to coverage (v211)
+    const int want=multi?(coverage?2:1):0;
+    if(samplesBound && want==boundSamplesMulti)return;
     DkMultisampleState state;dkMultisampleStateDefaults(&state);
-    if(multi){state.mode=state.rasterizerMode=msaa>=4?DkMsMode_4x:DkMsMode_2x;}
+    if(multi){state.mode=state.rasterizerMode=msaa>=4?DkMsMode_4x:DkMsMode_2x;state.alphaToCoverageEnable=coverage;}
     dkCmdBufBindMultisampleState(commands,&state);
-    boundSamplesMulti=multi?1:0;samplesBound=true;
+    boundSamplesMulti=want;samplesBound=true;
 }
 // v152: the multisampled mask averaged into the sampled one (the coverage of an edge as a fraction).
 void DekoBackend::resolveMask(){
+    markSegment(GpuSegment::Resolve); // v213
     if(!bloomMaskMs)return;
     tcBarrier(DkBarrier_Fragments,0);
     const auto from=bloomMaskMs->view(),to=bloomMask->view();
@@ -555,7 +825,9 @@ void DekoBackend::resolveMask(){
 void DekoBackend::bindSceneSamplers(){
     const int aniso=celosia::live::settings().anisotropy.load(std::memory_order_relaxed);
     const uint32_t set=aniso>=16?4u:aniso>=8?3u:aniso>=4?2u:aniso>=2?1u:0u;
-    dkCmdBufBindSamplerDescriptorSet(commands, samplers->gpu()+(set*8+(diagGpuMode==3?4:0))*sizeof(DkSamplerDescriptor), 4);
+    // v223: 8 bound (4..7: the wraps without anisotropy); diag mode 3 the nearest-mip ones (40..43)
+    if(diagGpuMode==3)dkCmdBufBindSamplerDescriptorSet(commands, samplers->gpu()+40*sizeof(DkSamplerDescriptor), 4);
+    else dkCmdBufBindSamplerDescriptorSet(commands, samplers->gpu()+set*8*sizeof(DkSamplerDescriptor), 8);
 }
 // v164: the present thread (backend.hpp PresentJob). Each job: its display images ready on the render queue
 // (fence), then for the generated (if any) and the real image: acquire, copy, present with its interval;
@@ -842,6 +1114,7 @@ bool DekoBackend::resolvedEligible(const Draw &draw) const{
     return true;
 }
 void DekoBackend::postQuad(const DkImage &target,uint32_t directSlot){
+    markSegment(GpuSegment::Resolve); // v213
     auto &live=celosia::live::settings();
     // v169 (GPU rewrite #2): multisampled scene, no post pass and the output's size (the 60 FPS bench's
     // configuration: MSAA 2x, 1280 x 720): the samples resolved straight into the target (RGBA8, the same size)
@@ -859,7 +1132,7 @@ void DekoBackend::postQuad(const DkImage &target,uint32_t directSlot){
         tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
         bindTarget(target,nullptr,ow,oh);
         if(compositePending){
-            markSegment(GpuSegment::Screen);
+            markSegment(GpuSegment::Bloom);
             bloomQuad(18,bloomChainSlot[6],DescriptorSlots::None,compositeScale,compositeColour,true,-1.0f);
             markDrawTime(-5);
         }
@@ -876,7 +1149,7 @@ void DekoBackend::postQuad(const DkImage &target,uint32_t directSlot){
         if(compositePending){
             tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
             bindTarget(sceneResolved->image,nullptr,rw,rh);
-            markSegment(GpuSegment::Screen);
+            markSegment(GpuSegment::Bloom);
             bloomQuad(18,bloomChainSlot[6],DescriptorSlots::None,compositeScale,compositeColour,true,-1.0f);
             markDrawTime(-5);
         }
@@ -890,12 +1163,23 @@ void DekoBackend::postQuad(const DkImage &target,uint32_t directSlot){
         }
     }
     resolvedDraws.clear();resolvedFrom=nullptr;compositePending=false;
+    // v194: SMAA on the finished scene; the post pass then reads its output.
+    uint32_t postSource=sceneSlot;
+    if(smaaOn && smaaOut && diagGpuMode==0 && celosia::live::settings().smaa.load(std::memory_order_relaxed)){
+        markSegment(GpuSegment::Screen);
+        runSmaa();
+        postSource=smaaOutSlot;
+        markDrawTime(-12);
+    }
+    markSegment(GpuSegment::Post); // v213
     {
         // v160: FXAA / sharpening without upscaling as a compute pass (post.comp.glsl: each texel read once
         // per tile instead of 9-13 sampler taps per pixel), then copied onto the target.
         const int aa=live.antiAliasing.load(std::memory_order_relaxed),sharp=std::clamp(live.sharpen.load(std::memory_order_relaxed),0,3);
         const bool fx=aa==1 || aa==4,deband=live.deband.load(std::memory_order_relaxed)!=0;
-        if(computePost && postOut && rw==ow && rh==oh && diagGpuMode==0 && (fx || sharp>0)){
+        const bool crt=crtShader && diagGpuMode==0 && live.crt.load(std::memory_order_relaxed)>0; // v195: the CRT pass instead
+        if(!crt && computePost && postOut && rw==ow && rh==oh && diagGpuMode==0 && (fx || sharp>0) && !live.aspect43.load(std::memory_order_relaxed) &&
+           live.colourGrade.load(std::memory_order_relaxed)==0 && live.contrast.load(std::memory_order_relaxed)==0){ // (v226)
             tcBarrier(DkBarrier_Full,DkInvalidateFlags_Image);
             const auto set=imageDescriptors->storage->gpu();
             if(boundImages!=set){dkCmdBufBindImageDescriptorSet(commands,set,ImageDescriptorSlots);boundImages=set;++lastDescriptorSetBinds;}
@@ -903,7 +1187,7 @@ void DekoBackend::postQuad(const DkImage &target,uint32_t directSlot){
             dkCmdBufBindShaders(commands,DkStageFlag_Compute,&cs,1);
             const int index=(fx?8:0)|(sharp<<1)|(deband?1:0);
             dkCmdBufBindUniformBuffer(commands,DkStage_Compute,0,postConstants->gpu()+DkGpuAddr(index)*256,256);
-            dkCmdBufBindTexture(commands,DkStage_Compute,0,dkMakeTextureHandle(sceneSlot,3));
+            dkCmdBufBindTexture(commands,DkStage_Compute,0,dkMakeTextureHandle(postSource,3));
             dkCmdBufBindImage(commands,DkStage_Compute,0,dkMakeImageHandle(postOutSlot));
             // v168 (GPU rewrite #2): with frame generation the target (LSFG's input, the output's size, RGBA8,
             // load/store) written by the compute pass itself: no postOut copy and one full barrier less a real
@@ -935,8 +1219,51 @@ void DekoBackend::postQuad(const DkImage &target,uint32_t directSlot){
             return;
         }
     }
+    // v228 (the user's request: renut's FSR 1): EASU (packed halves) from the scene into an output-sized target first;
+    // the post pass below then reads it at 1:1 with RCAS as its sharpening. Only while the picture is enlarged, without
+    // FXAA (its own shader) or the CRT filter.
+    bool fsrActive=false;
+    {
+        const int aaNow=live.antiAliasing.load(std::memory_order_relaxed);
+        const bool crtOn=crtShader && diagGpuMode==0 && live.crt.load(std::memory_order_relaxed)>0;
+        if(live.upscaleFilter.load(std::memory_order_relaxed)==2 && (rw!=ow || rh!=oh) && aaNow!=1 && aaNow!=4 && !crtOn &&
+           fsrEasuShader && postFsrShader && diagGpuMode==0 && ensureFsrTarget()){
+            const uint32_t pw=live.aspect43.load(std::memory_order_relaxed)?std::min(ow,(oh*4u+1u)/3u):ow;
+            tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
+            bindTarget(fsrOut->image,nullptr,pw,oh);
+            DkDepthStencilState ds;dkDepthStencilStateDefaults(&ds);ds.depthTestEnable=false;ds.depthWriteEnable=false;
+            dkCmdBufBindDepthStencilState(commands,&ds);
+            DkColorWriteState cw;dkColorWriteStateDefaults(&cw);dkCmdBufBindColorWriteState(commands,&cw);
+            DkColorState cs;dkColorStateDefaults(&cs);cs.blendEnableMask=0;dkCmdBufBindColorState(commands,&cs);
+            Material fm{};for(unsigned i=0;i<4;++i)fm.clip[i*5]=1;
+            fm.params[0]=1.0f/32.0f; // the flat threshold (renut's tested value: AMD's quality at 60 % of the pixels bilinear)
+            fm.params[2]=1.0f/float(pw);fm.params[3]=1.0f/float(oh);
+            fm.bgFog[0]=1.0f/float(rw);fm.bgFog[1]=1.0f/float(rh);fm.bgFog[2]=float(rw)/float(pw);fm.bgFog[3]=float(rh)/float(oh);
+            const DkShader *fsrShaders[]{&vertexShader->shader,&fsrEasuShader->shader};
+            dkCmdBufBindShaders(commands,DkStageFlag_GraphicsMask,fsrShaders,2);
+            pushMaterial(fm);
+            const auto set=imageDescriptors->storage->gpu();
+            if(boundImages!=set){dkCmdBufBindImageDescriptorSet(commands,set,ImageDescriptorSlots);boundImages=set;++lastDescriptorSetBinds;}
+            dkCmdBufBindTexture(commands,DkStage_Fragment,0,dkMakeTextureHandle(postSource,3));
+            bindVtxFormat(0);dkCmdBufBindVtxBuffer(commands,0,shadowTriangle->gpu(),3*sizeof(Vertex));
+            dkCmdBufDraw(commands,DkPrimitive_Triangles,3,1,0,0);
+            postSource=fsrOutSlot;fsrActive=true;
+        }
+    }
     tcBarrier(DkBarrier_Fragments,DkInvalidateFlags_Image);
     bindTarget(target,nullptr,ow,oh);
+    // v209 (Graphics > aspect ratio 4:3): the picture in the middle 4:3 of the output, black bars at the sides (the
+    // post shaders' uv from params.zw, the picture's corner); the menu drawn after it keeps the whole output.
+    const bool pillar=live.aspect43.load(std::memory_order_relaxed);
+    uint32_t pictureW=ow,pictureX=0;
+    if(pillar){
+        pictureW=std::min(ow,(oh*4u+1u)/3u);pictureX=(ow-pictureW)/2u;
+        dkCmdBufClearColorFloat(commands,0,DkColorMask_RGBA,0,0,0,1);
+        const DkViewport viewport{float(pictureX),0,float(pictureW),float(oh),0,1};
+        const DkScissor scissor{pictureX,0,pictureW,oh};
+        dkCmdBufSetViewports(commands,0,&viewport,1);
+        dkCmdBufSetScissors(commands,0,&scissor,1);
+    }
     DkDepthStencilState depthState;dkDepthStencilStateDefaults(&depthState);
     depthState.depthTestEnable=false;depthState.depthWriteEnable=false;
     dkCmdBufBindDepthStencilState(commands,&depthState);
@@ -945,29 +1272,73 @@ void DekoBackend::postQuad(const DkImage &target,uint32_t directSlot){
     DkColorState colourState;dkColorStateDefaults(&colourState);colourState.blendEnableMask=0;
     dkCmdBufBindColorState(commands,&colourState);
     Material material{};for(unsigned i=0;i<4;++i)material.clip[i*5]=1;
-    material.params[0]=1.0f/float(ow);material.params[1]=1.0f/float(oh);material.alpha[0]=-1;
+    material.params[0]=1.0f/float(pictureW);material.params[1]=1.0f/float(oh);material.alpha[0]=-1;
+    material.params[2]=float(pictureX);material.params[3]=0.0f;
+    {
+        // v211 (Graphics > colour grading): 1 cinematic (a little less saturation, more contrast, a soft S-curve,
+        // warm, lifted shadows), 2 vivid (more saturation and contrast); post shaders' grade().
+        const int g=std::clamp(live.colourGrade.load(std::memory_order_relaxed),0,2);
+        static const float look[3][8]{{0,1,1,0,0,0,0,0},{1,0.92f,1.08f,0.035f,0.010f,0.008f,0.012f,0.35f},{1,1.22f,1.06f,0.01f,0,0,0,0.15f}};
+        std::copy_n(look[g],4,material.fog);std::copy_n(look[g]+4,4,material.fogColour);
+        // v226 (the user's request: the cinematic looks washed out): the contrast's black point and S-curve share
+        static const float contrast[7][2]{{-0.12f,-0.45f},{-0.08f,-0.30f},{-0.04f,-0.15f},{0,0},{0.04f,0.15f},{0.08f,0.30f},{0.12f,0.45f}};
+        const int k=std::clamp(live.contrast.load(std::memory_order_relaxed),-3,3)+3; // -3 .. +3
+        material.lod[0]=contrast[k][0];material.lod[1]=contrast[k][1];
+    }
     const int aa=live.antiAliasing.load(std::memory_order_relaxed);
     static const float sharpness[4]{0.0f,0.35f,0.7f,1.0f};
     material.debug[0]=(aa==1 || aa==4)?1.0f:0.0f;
     material.debug[1]=sharpness[std::clamp(live.sharpen.load(std::memory_order_relaxed),0,3)];
-    material.debug[2]=(rw!=ow || rh!=oh) && live.upscaleFilter.load(std::memory_order_relaxed)==1?1.0f:0.0f;
+    { // v226: 1 bicubic, 2 FSR 1 (EASU), only when the picture is enlarged
+        const int up=live.upscaleFilter.load(std::memory_order_relaxed);
+        material.debug[2]=(rw!=ow || rh!=oh) && up>0?float(std::min(up,2)):0.0f;
+    }
     material.debug[3]=live.deband.load(std::memory_order_relaxed)?1.0f:0.0f;
     material.bgFog[0]=1.0f/float(rw);material.bgFog[1]=1.0f/float(rh);material.bgFog[2]=float(rw);material.bgFog[3]=float(rh);
+    if(fsrActive){ // v228: EASU's target read at 1:1; RCAS's sharpness exp2(-stops) from the sharpening slider (0: none)
+        static const float rcasSharp[4]{0.0f,0.5f,0.7071f,0.8706f}; // 1, 0.5, 0.2 stops
+        material.debug[1]=rcasSharp[std::clamp(live.sharpen.load(std::memory_order_relaxed),0,3)];
+        material.debug[2]=0.0f;material.lod[2]=1.0f/32.0f;
+        material.bgFog[0]=1.0f/float(ow);material.bgFog[1]=1.0f/float(oh);material.bgFog[2]=float(ow);material.bgFog[3]=float(oh);
+    }
     {
         // v164: the post shader for the options on: FXAA (postfx: post.frag's FXAA path), none (postplain:
         // its one tap), else post.frag itself.
         const bool variants=postVariants && postFxShader && postPlainShader && diagGpuMode==0;
         const bool fxOn=material.debug[0]>0.5f,plain=!fxOn && material.debug[1]<=0.0f && material.debug[2]<=0.5f && material.debug[3]<=0.5f;
         const DkShader *fragment=variants && fxOn?&postFxShader->shader:variants && plain?&postPlainShader->shader:&postFragmentShader->shader;
+        // v228: FSR 1: the RCAS build over EASU's target; FSR wanted but not run (no target, FXAA, CRT): bicubic
+        if(fsrActive)fragment=&postFsrShader->shader;
+        else if(material.debug[2]>1.5f)material.debug[2]=1.0f;
+        const int crtLevel=crtShader && diagGpuMode==0?std::clamp(live.crt.load(std::memory_order_relaxed),0,2):0;
+        if(crtLevel>0){
+            // v195: the CRT filter (crt.frag.glsl) in place of the post shader: light = fine lines (one per two
+            // output rows), faint mask, barely curved; strong = one line per three rows (240 at 720p), deeper mask,
+            // curved. The gain brings the average brightness back to about the scene's.
+            const bool strong=crtLevel==2;
+            material.debug[0]=strong?0.27f:0.36f;
+            material.debug[1]=float(oh)/(strong?3.0f:2.0f);
+            material.debug[2]=strong?0.09f:0.03f;
+            material.debug[3]=strong?0.30f:0.15f;
+            material.bgFog[0]=strong?1.55f:1.18f;material.bgFog[1]=strong?0.22f:0.14f;
+            material.bgFog[2]=float(ow);material.bgFog[3]=float(oh);
+            fragment=&crtShader->shader;
+        }
         const DkShader *shaders[]{&vertexShader->shader,fragment};
         dkCmdBufBindShaders(commands,DkStageFlag_GraphicsMask,shaders,2);
     }
     pushMaterial(material);
     const auto set=imageDescriptors->storage->gpu();
     if(boundImages!=set){dkCmdBufBindImageDescriptorSet(commands,set,ImageDescriptorSlots);boundImages=set;++lastDescriptorSetBinds;}
-    dkCmdBufBindTexture(commands,DkStage_Fragment,0,dkMakeTextureHandle(sceneSlot,3));
+    dkCmdBufBindTexture(commands,DkStage_Fragment,0,dkMakeTextureHandle(postSource,3));
     bindVtxFormat(0);dkCmdBufBindVtxBuffer(commands,0,shadowTriangle->gpu(),3*sizeof(Vertex));
     dkCmdBufDraw(commands,DkPrimitive_Triangles,3,1,0,0);
+    if(pillar){ // v209: the whole output again for what follows (the menu)
+        const DkViewport viewport{0,0,float(ow),float(oh),0,1};
+        const DkScissor scissor{0,0,ow,oh};
+        dkCmdBufSetViewports(commands,0,&viewport,1);
+        dkCmdBufSetScissors(commands,0,&scissor,1);
+    }
     markDrawTime(-7);
     boundFragment=-1;boundDepth=boundMask=boundBlend=-1;boundHandleValid=false;
 }
@@ -1365,14 +1736,15 @@ void DekoBackend::splitAlphaTest(Draw &draw){
         return regionTex && float(regionHi[t])*2.0f/255.0f*float(m.triangleAlpha[t])/128.0f*s.opacity*1.01f<0.0199f;
     };
     std::shared_ptr<Mesh::AlphaSplit> result;
-    if(!m.transient && m.split && m.split->lo==lo && m.split->hi==hi && m.split->need==need && m.split->failure==failure &&
-       m.split->regionTexture==regionTex && (!regionTex || (m.split->regionU==s.uvOffset[0] && m.split->regionV==s.uvOffset[1] &&
-       m.split->regionClamp==s.clamp)))
-        result=m.split;
+    const std::shared_ptr<Mesh::AlphaSplit> &kept232=m.split;
+    if(!m.transient && kept232 && kept232->lo==lo && kept232->hi==hi && kept232->need==need && kept232->failure==failure &&
+       kept232->regionTexture==regionTex && (!regionTex || (kept232->regionU==s.uvOffset[0] && kept232->regionV==s.uvOffset[1] &&
+       kept232->regionClamp==s.clamp)))
+        result=kept232;
     else{
         // Kept meshes keep their first split (persistent index lists); other bounds (an animated
         // opacity) and frame meshes use this frame's storage.
-        const bool keep=!m.transient && !m.split;
+        const bool keep=!m.transient && !kept232;
         result=std::make_shared<Mesh::AlphaSplit>();
         result->lo=lo;result->hi=hi;result->need=need;result->failure=failure;
         result->regionTexture=regionTex;result->regionU=s.uvOffset[0];result->regionV=s.uvOffset[1];result->regionClamp=s.clamp;
@@ -1405,7 +1777,7 @@ void DekoBackend::splitAlphaTest(Draw &draw){
         if(keep)mesh->split=result;
     }
     if(!result->mainDropped && !result->failDropped)return;
-    if(s.background)draw.wholeMesh=draw.mesh; // v170a: for the merged pass (before the halves replace it)
+    draw.wholeMesh=draw.mesh; // v170a: for the merged pass (before the halves replace it); v213: every draw (the merge covers them all)
     // The failure pass keeps the original mesh when the main one changes.
     if(result->failEmpty)draw.failureEmpty=true;
     else draw.failureMesh=result->fail?result->fail:mesh;
@@ -1447,6 +1819,11 @@ Material DekoBackend::materialFor(const Draw &draw, bool failurePass) const {
         else if (result.lod[2] > 0) result.lod[0] -= result.lod[1] * shift;
     }
     result.lod[3] = s.fresnel ? -1 : (s.lit ? 1 : 0);
+    // v235 (the colossi's grey eyes; the v235 log: the eye's glow is a white 64 x 64 sprite and a teal one, additive in
+    // the glow layer, taken as lit because their packets carry normals, so the scene's grey lights (0.5 / 0.2 / 0.1,
+    // ambient 0.33) dimmed them to grey): the glow layer's additive draws unlit (their own colour), as the glow they are.
+    // v237: it changed nothing on the eyes (the user's captures 20:59): only with CELOSIA_DIAG_EYES235=1.
+    if (s.lit && !s.fresnel && s.order == 8 && s.blend == Blend::Additive && !s.screen && eyes235) result.lod[3] = 0;
     result.alpha[0] = s.alphaTest & 1 ? (s.alphaTest >> 1) & 7 : -1;
     result.alpha[1] = (s.alphaTest >> 4) & 255;
     result.alpha[2] = failurePass;
@@ -1517,6 +1894,83 @@ void DekoBackend::pushMaterial(const Material &material) {
         r=last+1;
     }
 }
+// v229: the recording state of the calling thread (the per-thread caches), handed from the helper to the render thread.
+DekoBackend::RecCaches DekoBackend::saveCaches(){
+    return RecCaches{boundDepth,boundMask,boundBlend,boundFragment,boundSamplesMulti,vtxFormat,nativeVertexBound,boundHandleValid,samplesBound,
+                     pushedValid,boundHandle,boundImages,pushedMaterial};
+}
+void DekoBackend::loadCaches(const RecCaches &c){
+    boundDepth=c.depth;boundMask=c.mask;boundBlend=c.blend;boundFragment=c.fragment;boundSamplesMulti=c.samplesMulti;vtxFormat=c.vtx;
+    nativeVertexBound=c.vertexBound;boundHandleValid=c.handleValid;samplesBound=c.samplesBound;pushedValid=c.pushedValid;
+    boundHandle=c.handle;boundImages=c.images;pushedMaterial=c.pushed;
+}
+// v229: the helper thread (libnx: std::thread is unusable here, v97), on core 3 (or 2) at the render thread's priority.
+bool DekoBackend::startHelper(){
+    if(helperStarted)return true;
+    if(helperFailed)return false;
+    s32 priority=0x2C;(void)svcGetThreadPriority(&priority,CUR_THREAD_HANDLE);
+    u64 allowed=0;const bool core3=R_SUCCEEDED(svcGetInfo(&allowed,InfoType_CoreMask,CUR_PROCESS_HANDLE,0)) && (allowed&8u);
+    const int core=core3?3:2;
+    if(R_FAILED(threadCreate(&helperThread,[](void *self){static_cast<DekoBackend *>(self)->helperRun();},this,nullptr,0x20000,priority,core))){
+        std::fputs("[par229] helper thread unavailable\n",stderr);helperFailed=true;return false;
+    }
+    if(core3)(void)svcSetThreadCoreMask(helperThread.handle,3,0xCu); // cores 2-3, as the boost's offload workers
+    if(R_FAILED(threadStart(&helperThread))){threadClose(&helperThread);std::fputs("[par229] helper thread did not start\n",stderr);helperFailed=true;return false;}
+    helperStarted=true;
+    std::fprintf(stderr,"[par229] helper thread on core %d (priority 0x%X)\n",core,unsigned(priority));
+    return true;
+}
+void DekoBackend::helperRun(){
+    commands=helperCommands.value;
+    for(;;){
+        {
+            std::unique_lock<std::mutex> lock(helperMutex);
+            helperWake.wait(lock,[this]{return helperStop || (helperBusy && !helperJob.done);});
+            if(helperStop)return;
+        }
+        try{helperRecord(helperJob);}
+        catch(const std::exception &e){helperJob.list=0;std::fprintf(stderr,"[par229] helper run failed: %s\n",e.what());}
+        {std::lock_guard<std::mutex> lock(helperMutex);helperJob.done=true;}
+        helperDone.notify_all();
+    }
+}
+// v229: the main loop's plain path (the merged FB_ONLY pass, the draw, its failure pass) for draws [from, to), with
+// every cache unknown at the start (the GPU's state there is the render thread's list's end).
+void DekoBackend::helperRecord(HelperJob &job){
+    const auto &prepass=*static_cast<const PrepassPlan *>(job.prepass);
+    const auto &block=helperBlocks[std::size_t(helperFrame-frames.data())];
+    dkCmdBufClear(commands);
+    dkCmdBufAddMemory(commands,block->handle(),block->offset,block->bytes);
+    if(tiledCache)dkCmdBufTiledCacheOp(commands,DkTiledCacheOp_Enable);
+    boundDepth=boundMask=boundBlend=-1;boundFragment=-1;nativeVertexBound=false;boundHandle=0;boundHandleValid=false;boundImages=0;
+    vtxFormat=-1;pushedValid=false;samplesBound=true;boundSamplesMulti=job.samplesMulti;skyActive=job.sky;inBackgroundPass=false;
+    static const bool mergeAll213=std::getenv("CELOSIA_DIAG_NO_ALPHA_MERGE213")==nullptr;
+    const auto &draws=*job.draws;
+    emitNs230=0;
+    job.startNs=armTicksToNs(armGetSystemTick()); // v230
+    for(std::size_t i=job.from;i<job.to;++i){
+        const auto &draw=draws[i];
+        if(draw.state.reflectionSource)continue;
+        if(skyActive && draw.state.background)continue;
+        const bool failure=needsAlphaFailurePass(draw.state,draw.mesh->minAlpha,draw.texture->minAlpha);
+        if(failure && mergeBgAlpha && diagGpuMode==0 && (draw.state.background || mergeAll213) && !draw.state.shadowVolume && (draw.state.alphaTest&1) &&
+           ((draw.state.alphaTest>>12)&3)==1 && !(pipelineKey(draw.state,false).depth&2) && !(pipelineKey(draw.state,true).depth&2)){
+            Draw merged=draw;merged.state.alphaTest=0;++lastMergedBgAlpha;
+            if(!draw.state.background)++lastMergedAlpha213;
+            if(merged.wholeMesh)merged.mesh=merged.wholeMesh;
+            merged.mainEmpty=merged.failureEmpty=merged.bgMainEmpty=false;merged.failureMesh=nullptr;
+            emitDraw(merged,false,prepass.farBackdrop(i,draw.state));
+            continue;
+        }
+        if(!draw.bgMainEmpty)emitDraw(draw,false,prepass.farBackdrop(i,draw.state));
+        if(failure && diagGpuMode!=1)emitDraw(draw,true);
+    }
+    tcFlush();
+    job.list=dkCmdBufFinishList(commands);
+    job.out=saveCaches();
+    job.endNs=armTicksToNs(armGetSystemTick()); // v230
+    job.emitNs=armTicksToNs(emitNs230);
+}
 void DekoBackend::emitDraw(const Draw &draw, bool failurePass, bool farBackdrop) {
     if(draw.faint || (failurePass?draw.failureEmpty:draw.mainEmpty))return;
     const auto &s = draw.state;
@@ -1549,6 +2003,9 @@ void DekoBackend::emitDraw(const Draw &draw, bool failurePass, bool farBackdrop)
     if(diagGpuMode==6 && diagAdditive)key.mask=0;
     // Planned backdrops test (never write) against the pre-pass depth at the far plane.
     if(farBackdrop){key.depth=1;++lastPrepassBackdrops;}
+    // v241 (optional, the colossi's eyes): CELOSIA_DIAG_GLOWNODEPTH241=1 draws the glow layer's additive draws without the
+    // depth test (the eye's glow sprites sit inside the socket).
+    if(glowNoDepth241 && s.order==glow.order && s.blend==Blend::Additive && !s.screen)key.depth=0;
     // Background image pass: layer 1 depth tested into its own image (GL Tuning::backgroundDepth);
     // the failure half of an alpha-tested draw writes depth only for ZB_ONLY, as in the picture.
     if(inBackgroundPass && s.background && !s.screen)
@@ -1572,6 +2029,23 @@ void DekoBackend::emitDraw(const Draw &draw, bool failurePass, bool farBackdrop)
     const bool early=!opaque && (key.depth&1) && !(key.depth&2);
     if(early)++lastEarlyDraws;
     int fragment=(diagTarget && diagGpuMode==10)?3:(diagGpuMode==5 || (diagGpuMode==4 && failurePass))?0:opaque?1:early?2:0;
+    // v211 (Graphics > soft cut-out edges): with MSAA, the passing pass of an alpha-tested draw that writes depth
+    // (leaves, grass, hair, the colossi's fur cards) covers its samples by its alpha: smooth cut-out edges.
+    if(boundSamplesMulti!=0){
+        bool coverage=!failurePass && (s.alphaTest&1) && (key.depth&2) && !s.screen && !s.background &&
+            celosia::live::settings().alphaCoverage.load(std::memory_order_relaxed);
+        // v217 diagnosis: the soft-edge draws counted by alpha-test action (0 keep, 1 FB only, 2 Z only, 3 RGB only)
+        // and order. v218 default (was CELOSIA_DIAG_A2C_KEEP217): soft edges only where the failing pixels are not
+        // drawn by a failure pass (an FB_ONLY draw's failing pixels are already blended in: the coverage only thins
+        // it; same picture, -2.6 ms GPU in the intro). CELOSIA_DIAG_A2C_ALL218=1 restores coverage on every draw.
+        if(coverage){
+            const unsigned action=(s.alphaTest>>12)&3;
+            static const bool keepOnly=std::getenv("CELOSIA_DIAG_A2C_ALL218")==nullptr;
+            if(keepOnly && action==1){coverage=false;++a2cLeft217;}
+            else ++a2cDraws217[action][std::min<unsigned>(s.order,15u)];
+        }
+        if(boundSamplesMulti==3 || (boundSamplesMulti==2)!=coverage)bindSamples(true,coverage); // v229: 3 = the helper's unknown
+    }
     if(boundDepth!=key.depth){
         DkDepthStencilState depthState;dkDepthStencilStateDefaults(&depthState);
         depthState.depthTestEnable=(key.depth&1)!=0;
@@ -1616,8 +2090,34 @@ void DekoBackend::emitDraw(const Draw &draw, bool failurePass, bool farBackdrop)
        (s.blend==Blend::Additive || s.blend==Blend::Subtract)){material.params[3]=2;++lastZeroAddDraws;}
     // v179 (the user's PCSX2 capture: the sigil added twice the light over the colossus's skin, +72/+89/+87 vs
     // +32/+39/+40): the additive draws of the glow layer (the weak points' sigils) add half their colour.
-    if(s.order==8 && s.blend==Blend::Additive && !s.screen && material.debug[3]==0 &&
+    if(tint237 && !s.screen){ // v237 (diagnostics: which draw the colossi's eyes are): a flat colour per kind
+        const bool add=s.blend==Blend::Additive;const Texture *t=draw.texture.get();
+        const unsigned size=t?std::max(t->width,t->height):0u;
+        float c[3]{-1,0,0};
+        if(s.order==8 && add){c[0]=1;c[1]=0;c[2]=1;}                       // magenta: glow layer, additive
+        else if(s.order==8){c[0]=1;c[1]=0;c[2]=0;}                         // red: glow layer, other blends
+        else if(s.order==6 && add){c[0]=1;c[1]=1;c[2]=0;}                  // yellow: layer 6, additive
+        else if(add){c[0]=0;c[1]=1;c[2]=0;}                                // green: any other additive
+        else if(s.lit && t && size<=64){c[0]=0;c[1]=1;c[2]=1;}             // cyan: lit, texture up to 64
+        else if(s.lit && t && size<=128){c[0]=0;c[1]=0;c[2]=1;}            // blue: lit, texture up to 128
+        else if(!s.lit && t && size<=64 && !s.background){c[0]=1;c[1]=0.5f;c[2]=0;} // orange: unlit, texture up to 64
+        if(c[0]>=0){material.debug[0]=c[0];material.debug[1]=c[1];material.debug[2]=c[2];material.debug[3]=1;}
+    }
+    if(s.order==8 && s.blend==Blend::Additive && !s.screen && material.debug[3]==0 && !noSigilHalf234 &&
        celosia::live::settings().sigilPs2.load(std::memory_order_relaxed))material.debug[2]=0.5f;
+    if(eyes234 && !failurePass && (s.order==8 || s.blend==Blend::Additive)){ // v234 (diagnostics: the colossi's grey eyes)
+        const Texture *t=draw.texture.get();
+        const uint64_t key=(uint64_t(uintptr_t(t))<<8)^(uint64_t(s.order)<<2)^uint64_t(s.blend)^(uint64_t(s.screen)<<1);
+        std::lock_guard<std::mutex> lock(eyesMutex234);
+        Eyes234 &e=eyesSeen234[key];
+        if(!e.draws++){
+            e.order=s.order;e.blend=uint8_t(s.blend);e.screen=s.screen;e.half=material.debug[2]==0.5f;
+            if(t){e.w=t->width;e.h=t->height;e.replaced=t->replaced;std::copy_n(t->diagRGB,3,e.tex);}
+            if(draw.mesh)std::copy_n(draw.mesh->diagVtx,4,e.vtx);
+            e.lit=s.lit;e.fresnel=s.fresnel;e.mask=uint8_t(boundMask);e.opacity=s.opacity;e.alphaTest=s.alphaTest;std::copy_n(s.light+16,16,e.lights);
+            if(t)e.texMaxA=t->maxAlpha;
+        }
+    }
     // v178: the water's reads (native.frag's textured 2 / 3; the generic shader, never a lean one).
     const bool waterRead=s.reflectionSample || s.refractionSample;
     if(waterRead){
@@ -1653,7 +2153,17 @@ void DekoBackend::emitDraw(const Draw &draw, bool failurePass, bool farBackdrop)
         boundFragment=fragment;
     }
     pushMaterial(material);
-    bindTexture(diagGpuMode==7 && diagAdditive?*dummyTexture:*draw.texture,(s.screenCopy || waterRead)?uint8_t(3):s.clamp); // v176: the copy clamped (v178: the mirror too)
+    // v223 diagnosis (aniso 16x costs ~4 ms on average, 13 ms in the forest's worst frames, mostly alpha-tested
+    // foliage): CELOSIA_DIAG_FOLIAGE_ANISO1_223=1 samples alpha-tested world draws without anisotropy.
+    static const bool foliageAniso1=std::getenv("CELOSIA_DIAG_FOLIAGE_ANISO1_223")!=nullptr;
+    // v224: only draws that can discard (cut-out foliage); v223 took every alpha-tested draw and the ground (alpha-tested
+    // with opaque texels on this game) lost its sharpness at a distance (shots/cmp223_ground.jpg).
+    // v224: Graphics > advanced "Anisotropic filtering on foliage" (off: these draws without anisotropy; the diag forces it)
+    const bool foliageOff=foliageAniso1 || !celosia::live::settings().foliageAniso.load(std::memory_order_relaxed);
+    const bool noAniso=foliageOff && diagGpuMode!=3 && (s.alphaTest&1) && !s.screen && !s.background && !s.screenCopy && !waterRead &&
+        draw.mesh && draw.texture && !canUseOpaqueFragment(s,draw.mesh->minAlpha,draw.texture->minAlpha,false);
+    if(noAniso)++lastNoAnisoDraws223;
+    bindTexture(diagGpuMode==7 && diagAdditive?*dummyTexture:*draw.texture,uint8_t(((s.screenCopy || waterRead)?uint8_t(3):s.clamp)|(noAniso?4:0))); // v176: the copy clamped (v178: the mirror too)
     submitGeometry(failurePass && draw.failureMesh?*draw.failureMesh:*draw.mesh);
 }
 void DekoBackend::submitGeometry(const Mesh &mesh) {
@@ -1809,7 +2319,9 @@ void DekoBackend::resolveShadows(float amount,int slot) {
         bloomQuad(7,bloomMaskSlot,none,reduce,nullptr,0,-1.0f);
         barrier();markDrawTime(-13);
         if(!noBlur){
-        const float k=float(rw)/512.0f;
+        // v211 (Graphics > detailed character shadows): a third of the blur's reach: the soft edge kept (bilinear
+        // from the reduced mask, blurred) but the shapes of the legs, the arms and the hair stay readable.
+        const float k=float(rw)/512.0f*(celosia::live::settings().sharpShadows.load(std::memory_order_relaxed)?0.35f:1.0f);
         bindTarget(shadowSmall[1]->image,nullptr,sw,sh);
         if(rect)dkCmdBufClearColorFloat(commands,0,DkColorMask_RGBA,0,0,0,0);
         scissor(Bl);
@@ -1898,13 +2410,19 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
     // every frame regrew them, copying each Draw and its two shared_ptrs). The frame's previous lists
     // (retired: beginFrame waited for this frame's fence) are cleared here as the assignment did.
     frame.draws.swap(draws); draws.clear(); frame.uploads.swap(uploads); uploads.clear();
+    if(frame.draws.size()>=parallelMin){ // v232: draw()'s parts on heavy frames
+        drawCalls232+=frameDrawCalls232;for(int q=0;q<3;++q)t232[q]+=armTicksToNs(frameT232[q]);
+    }
+    frameT232[0]=frameT232[1]=frameT232[2]=0;frameDrawCalls232=0;
     frameBlurs.swap(blurs);blurs.clear(); // v177
     std::stable_sort(frameBlurs.begin(),frameBlurs.end(),[](const ScreenBlur &a,const ScreenBlur &b){return a.order<b.order;});
     const uint32_t frameMergedAlpha=mergedAlphaDraws;mergedAlphaDraws=0;
     resolvePendingMeshes(frame.draws,meshes);
     if(!held){
         lastOpaqueDraws=lastGenericDraws=lastShadowDraws=lastEarlyDraws=lastLeanDraws=lastPrepassDraws=lastPrepassBackdrops=lastStrictFailureDraws=0;
-        lastMergedAlphaDraws=frameMergedAlpha;lastMergedBgAlpha=0;
+        lastMergedAlphaDraws=frameMergedAlpha;lastMergedBgAlpha=0;shownMergedAlpha213=lastMergedAlpha213;lastMergedAlpha213=0;
+        std::memcpy(shownA2c217,a2cDraws217,sizeof(a2cDraws217));std::memset(a2cDraws217,0,sizeof(a2cDraws217));shownA2cLeft217=a2cLeft217;a2cLeft217=0;
+        shownNoAniso223=lastNoAnisoDraws223;lastNoAnisoDraws223=0; // v223
         diagSky=diagSkyRequested && std::chrono::steady_clock::now()>=diagSkyFrom?diagSkyRequested:0;
         lastGenericAlphaModes.fill(0);
         for(int i=0;i<4;++i)lastFailureActions[i]=lastFailureBlend[i]=lastFailureRefs[i]=0;
@@ -1916,7 +2434,8 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
         // Bottom-of-pipeline reports exclude work belonging to the preceding frame.
         dkCmdBufReportCounter(commands,DkCounter_Timestamp,frame.gpuReports->gpu());
         frame.gpuTimingFrame=submittedFrames+1;frame.gpuTimingPending=true;
-        frame.gpuCountersPending=(++presentedNativeFrames%30)==0;
+        static const bool countersOn=std::getenv("CELOSIA_DIAG_PRESENT_LOG")!=nullptr; // v242: GPU counters / coverage only for the diagnosis log
+        frame.gpuCountersPending=countersOn && (++presentedNativeFrames%30)==0;
         frame.gpuCounterFrame=frame.gpuCountersPending?frame.gpuTimingFrame:0;
     }
     segments.active=frame.gpuCountersPending;segments.begin();
@@ -1945,10 +2464,9 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             // game loads a step per frame. Frames without a scene (round 107's rule: on at 150 draws or more,
             // off under 40: loading screens, logos, menus over black) are shown every refresh.
             {
-                static bool scene=true;
                 const std::size_t n=frame.draws.size();
-                if(n>=150)scene=true;else if(n<40)scene=false;
-                if(!scene)wanted=1;
+                if(n>=150)sceneNow=true;else if(n<40)sceneNow=false;
+                if(!sceneNow)wanted=1;
             }
             if(celosia::live::settings().frameGen.load(std::memory_order_relaxed)>0)wanted=swapIntervalNow; // v155: set before each of its presents
             if(wanted!=swapIntervalNow){dkSwapchainSetSwapInterval(swapchain,wanted);swapIntervalNow=wanted;}
@@ -1978,11 +2496,18 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             // count: pct x sqrt(0.80 / load)), in 5 % steps; down at once (after 10 frames) when the average is
             // over 87 %, up when the larger size is predicted under 85 %. A faster GPU (overclock) gives a lower
             // load and so a larger size. One change per second at most (each reallocates the scene's targets).
+            // v189 (the user's dock test, 2026-12-10: in the fights the scale sat at its least in both modes, the GPU at
+            // 105-168 % docked vs 77-112 % handheld): docked above 720 lines the least is 10 points lower (Performance
+            // 60 -> 50 %: 960x540 at 1080p, 1.56x the pixels of handheld's 432 lines for a GPU 1.67x faster), and at
+            // the least with the GPU still over 87 % MSAA 4x is drawn at 2x (msaaDown) until the scale has climbed
+            // 20 points with the GPU under 70 % (at most one MSAA change in 5 s: each one makes the targets again).
+            static bool msaaDown=false;static uint64_t msaaChangeNs=0;
             {
                 static int pct=100;static uint64_t lastChangeNs=0,lastLogNs=0;static uint32_t seenGpuFrame=0;
                 static double sum=0;static int samples=0;static double avg=0;static int overRun=0;
-                const int least=std::clamp(live.drsMinPercent.load(std::memory_order_relaxed),0,100);
-                if(least<=0 || least>=100){pct=100;sum=0;samples=0;overRun=0;}
+                int least=std::clamp(live.drsMinPercent.load(std::memory_order_relaxed),0,100);
+                if(docked && height>720 && least>0 && least<100)least=std::max(40,least-10);
+                if(least<=0 || least>=100){pct=100;sum=0;samples=0;overRun=0;msaaDown=false;}
                 else{
                     pct=std::max(pct,least);
                     const int mode=std::clamp(live.frameGen.load(std::memory_order_relaxed),0,3);
@@ -2006,6 +2531,21 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
                             if(avg*ratio*ratio<0.85)next=std::min(100,int(std::floor(double(pct)*std::sqrt(0.80/avg)/5.0))*5);
                         }
                         next=std::clamp(next,least,100);
+                        {   // v189: MSAA 4x -> 2x at the least while the GPU stays over 87 %; back after +20 points under 70 %
+                            const int aaNow=std::clamp(live.antiAliasing.load(std::memory_order_relaxed),0,4);
+                            const bool fourX=aaNow>=3 && !live.msaaFailed.load(std::memory_order_relaxed);
+                            const bool hot=avg>0.87 || overRun>=10;
+                            if(!fourX)msaaDown=false;
+                            else if(now-msaaChangeNs>5000000000ull){
+                                if(!msaaDown && pct==least && next==least && hot){
+                                    msaaDown=true;msaaChangeNs=now;
+                                    std::fprintf(stderr,"[drs] at its least %d%% with the GPU at %.0f%%: MSAA 4x -> 2x\n",least,avg*100.0);
+                                }else if(msaaDown && pct>=std::min(100,least+20) && avg<0.70){
+                                    msaaDown=false;msaaChangeNs=now;next=pct;
+                                    std::fprintf(stderr,"[drs] scale %d%% with the GPU at %.0f%%: MSAA back to 4x\n",pct,avg*100.0);
+                                }
+                            }
+                        }
                         if(next!=pct){
                             std::fprintf(stderr,"[drs] %d%% -> %d%% (load %.0f%% of %.1f ms)\n",pct,next,avg*100.0,periodNs/1e6);
                             pct=next;overRun=0;
@@ -2022,7 +2562,7 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             }
             const uint32_t width=celosia::live::widthFor(height);
             const int aa=std::clamp(live.antiAliasing.load(std::memory_order_relaxed),0,4);
-            const uint32_t samples=aa==2?2u:(aa>=3?4u:1u);
+            const uint32_t samples=aa==2?2u:(aa>=3?(msaaDown?2u:4u):1u);
             static int lastAa=-1;
             if(aa!=lastAa){lastAa=aa;live.msaaFailed=false;} // a new choice is tried again
             // v153: frame generation at the output's size; made again when the size or the flow quality changes.
@@ -2111,10 +2651,18 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
                             std::fprintf(stderr,"[lsfg] passthrough (the game reaches %.0f FPS: cpu %.1f gpu %.1f ms, real interval %.1f ms)\n",1e9/period,cpu/1e6,gpu/1e6,interval/1e6);
                         }
                     }
-                    if(fgPassthrough){
+                    // v190b (user: loads still twice as long at 30; their log had LSFG on, which kept the real frames
+                    // at 30 and so skipped v179's rule): without a scene, no generation and every refresh shown;
+                    // with the scene back, generation starts again from two new frames.
+                    if(!sceneNow && !fgLoadPause){fgLoadPause=true;std::fprintf(stderr,"[lsfg] paused: no scene (loading)\n");}
+                    else if(sceneNow && fgLoadPause){
+                        fgLoadPause=false;fgFrame=0;frameGen->reset();fgFast=0;fgRealEma=0;fgLastRealNs=0;fgShownStart=0;fgShownCount=0;
+                        std::fprintf(stderr,"[lsfg] resumed: scene back\n");
+                    }
+                    if(fgPassthrough || fgLoadPause){
                         fgOn=false;live.frameGenShown=0;live.frameGenReal=0;
                         const double refreshNs=1000.0*double(std::max<uint32_t>(4000u,live.refreshUs.load(std::memory_order_relaxed)));
-                        const int interval=std::max(1,int(period/refreshNs+0.5));
+                        const int interval=fgLoadPause?1:std::max(1,int(period/refreshNs+0.5));
                         if(interval!=swapIntervalNow){dkSwapchainSetSwapInterval(swapchain,interval);swapIntervalNow=interval;}
                     }
                 }
@@ -2122,9 +2670,17 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
                 if(frameGen){for(auto &f:frames)if(f.pending)dkFenceWait(&f.fence,-1);frameGen.reset();}
                 live.frameGenState=0;live.frameGenReal=0;live.frameGenShown=0;
             }
-            const bool post=aa==1 || aa==4 || live.sharpen.load(std::memory_order_relaxed)>0 || live.deband.load(std::memory_order_relaxed) || fgOn;
+            const bool smaaWanted=live.smaa.load(std::memory_order_relaxed) && smaaShader[2]!=nullptr; // v194
+            const bool crtWanted=live.crt.load(std::memory_order_relaxed)>0 && crtShader!=nullptr; // v195
+            const bool post=aa==1 || aa==4 || live.sharpen.load(std::memory_order_relaxed)>0 || live.deband.load(std::memory_order_relaxed) || fgOn || smaaWanted || crtWanted ||
+                live.aspect43.load(std::memory_order_relaxed) || // v209: the 4:3 bars are drawn by the post pass
+                live.colourGrade.load(std::memory_order_relaxed)>0 || // v211: so is the colour grading
+                live.contrast.load(std::memory_order_relaxed)!=0 || // v226: and the contrast
+                live.upscaleFilter.load(std::memory_order_relaxed)==2; // v226: and FSR 1 (on at any size: no remakes as DRS moves)
             const uint32_t wantSamples=live.msaaFailed.load(std::memory_order_relaxed)&&samples>1?1u:samples;
-            if(width!=rw || height!=rh || wantSamples!=msaa || post!=postOn){
+            // v191b: the lighting turned on or off with MSAA makes the targets again (2DMS, uncompressed depth).
+            const bool wantLightTargets=wantSamples>1 && live.lighting.load(std::memory_order_relaxed);
+            if(width!=rw || height!=rh || wantSamples!=msaa || post!=postOn || wantLightTargets!=lightTargets || smaaWanted!=smaaRequested){
                 const uint64_t resizeStart=armTicksToNs(armGetSystemTick());
                 try{resizeScene(width,height,wantSamples,post);}
                 catch(const std::exception &e){
@@ -2176,6 +2732,9 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             }
             frameSortNs=armTicksToNs(armGetSystemTick()-sortStart);
         }
+        const bool heavy231=frame.draws.size()>=parallelMin;uint64_t mark231=armGetSystemTick(); // v231
+        auto lap231=[&](int k){const uint64_t now=armGetSystemTick();if(heavy231)t231[k]+=armTicksToNs(now-mark231);mark231=now;};
+        if(heavy231)t231[0]+=frameSortNs;
         lastFaintDraws=lastFaintPartial=lastFaintTriangles=0;
         lastSplitDraws=lastSplitMainDropped=lastSplitFailDropped=0;
         lastClipDraws=lastClipTriangles=0;
@@ -2208,7 +2767,15 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
                 const float lo=(st.texture?float(draw.texture->minAlpha)/128.0f:1.0f)*st.opacity;
                 if(float(draw.mesh->minAlpha)*lo*0.995f>=need){st.alphaTest=0;++lastBgAlwaysPass;}
             }
-        for(auto &draw:frame.draws){cullFaint(draw);clipToTexture(draw);splitAlphaTest(draw);}
+        lap231(1);
+        if(heavy231){ // v231: each step timed (the same calls, same order per draw)
+            uint64_t c=0,t=0,a=0;
+            for(auto &draw:frame.draws){
+                const uint64_t t0=armGetSystemTick();cullFaint(draw);const uint64_t t1=armGetSystemTick();clipToTexture(draw);
+                const uint64_t t2=armGetSystemTick();splitAlphaTest(draw);const uint64_t t3=armGetSystemTick();c+=t1-t0;t+=t2-t1;a+=t3-t2;
+            }
+            t231[2]+=armTicksToNs(c);t231[3]+=armTicksToNs(t);t231[4]+=armTicksToNs(a);mark231=armGetSystemTick();
+        }else for(auto &draw:frame.draws){cullFaint(draw);clipToTexture(draw);splitAlphaTest(draw);}
         // v170a (GPU rewrite #1): background draws whose GEQUAL / GREATER test fails everywhere (see bgnever170).
         static const bool bgNever170Off=std::getenv("CELOSIA_DIAG_NO_BGNEVER170")!=nullptr;
         lastBgNeverPass=0;
@@ -2225,6 +2792,7 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
                 const float hi=(st.texture?float(draw.texture->maxAlpha)/128.0f:1.0f)*st.opacity;
                 if(float(draw.mesh->maxAlpha)*hi*1.005f+0.001f<need){draw.bgMainEmpty=true;++lastBgNeverPass;}
             }
+        lap231(5);
         if(submittedFrames%1800u==0u)
             std::fprintf(stderr,"[gpu168] frame %u: background always-pass %u, never-pass %u, clipped draws %u, vertex copies %u\n",submittedFrames,lastBgAlwaysPass,lastBgNeverPass,lastClipDraws,lastClipCopies);
         drawTiming=diagnosticCapture;
@@ -2233,6 +2801,7 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             std::memset(drawTimeReports->cpu(),0,MaxDrawTimes*16);
             drawTimeOwners.clear();markDrawTime(-1);
         }
+        mark231=armGetSystemTick();
         if(skyActive){
             // Layer 1 into the background image, in the frame's painter order.
             markSegment(GpuSegment::Backdrop);
@@ -2245,6 +2814,7 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             for(std::size_t i=0;i<frame.draws.size();++i){
                 const auto &draw=frame.draws[i];
                 if(!draw.state.background || draw.state.shadowVolume || draw.state.reflectionSource)continue; // (v178: the mirror's)
+                if(heavy231)++bgDraws231;
                 if(!draw.bgMainEmpty)emitDraw(draw,false,false); // v170a: not when it fails everywhere
                 if(needsAlphaFailurePass(draw.state,draw.mesh->minAlpha,draw.texture->minAlpha))emitDraw(draw,true,false);
                 markDrawTime(int(i)*4+2);
@@ -2259,14 +2829,20 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             drawImageQuad(bgSmallSlot,1.0f/float(rw),1.0f/float(rh));
             markDrawTime(-2);
         }
+        lap231(6);
         PrepassPlan prepass;
-        if(prepassEnabled && !diagSky){
+        // v229 (the user's run: the pre-pass re-recorded ~1800 draws, ~3 ms of the render thread, and cost the GPU more
+        // than it saved at 4000 draws): only up to prepassMaxDraws draws.
+        const bool prepassBusy=prepassMaxDraws && frame.draws.size()>prepassMaxDraws;
+        if(prepassBusy && prepassEnabled && !diagSky)++prepassSkipped;
+        if(prepassEnabled && !diagSky && !prepassBusy){
             prepass=planPrepass(frame.draws.size(),[&](std::size_t i)->const DrawState&{return frame.draws[i].state;},
                 [&](std::size_t i,uint8_t &va,uint8_t &ta){va=frame.draws[i].mesh->minAlpha;ta=frame.draws[i].texture->minAlpha;},prepassFlags);
             if(prepass.active)
                 for(std::size_t i=prepass.first;i<prepass.barrier;++i)if(prepassFlags[i]){markSegment(GpuSegment::Prepass);emitDepthOnly(frame.draws[i]);}
             markDrawTime(-3);
         }
+        lap231(7);
         ShadowBatch shadows;
         // Coverage attribution is CPU-only bookkeeping on counter-sampled frames; the GPU
         // command stream is identical whether or not it runs.
@@ -2332,9 +2908,111 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             if(anyEffect)while(tailStart<frame.draws.size() && frame.draws[tailStart].state.order<=effectLast)++tailStart; // v177
         }
         bool tailOpen=false;
+        // v191: the RTX-like lighting before the first draw past the 3D world (the zFog's layer, 4 by default),
+        // with the camera's projection from the world's first draw; the resolved tail starts after it.
+        float lightProj[4]{};bool lightPending=false;uint32_t lightOrder=4;
+        if(celosia::live::settings().lighting.load(std::memory_order_relaxed) && lightShader && lightMsShader &&
+           depthReadSlot!=DescriptorSlots::None && !lightFailed && !diagSky && !inBackgroundPass){
+            if(fog.enabled && fog.order>=2u && fog.order<=8u)lightOrder=fog.order;
+            for(const auto &d:frame.draws){
+                const auto &s=d.state;
+                if(s.order<2u || s.order>=lightOrder || s.screen || s.background || s.shadowVolume || !d.mesh)continue;
+                if(projectionOf(d.clip.data(),lightProj)){lightPending=true;break;}
+            }
+            if(lightPending){
+                std::size_t at=frame.draws.size();
+                for(std::size_t i=0;i<frame.draws.size();++i)if(frame.draws[i].state.order>=lightOrder){at=i;break;}
+                if(tailStart<at)tailStart=at;
+            }
+        }
+        // v229 (the user's run: 4000 draws took 15-19 ms to record, the game thread waited for it: 27 FPS at any
+        // resolution): the longest run of plain draws of one layer (nothing but emitDraw in this loop: no effect, pass,
+        // copy, mirror, shadow volume or menu draw, before the resolved tail) is split: its last part recorded by the
+        // helper thread (another core) into its own command list while this thread records up to it. Its first draw
+        // stays here (the layer's events run before it). At the split this thread submits its list, then the
+        // helper's, takes the helper's bound state and goes on after the run. Not on GPU-timed frames.
+        std::size_t helperFrom=0,helperTo=0;bool helperPosted=false;
+        if(parallelEnabled && !helperFailed && diagGpuMode==0 && !diagSky && !drawTiming && !segments.active && !attributeCoverage &&
+           frame.draws.size()>=parallelMin){
+            const std::size_t limit=std::min(tailStart,frame.draws.size());
+            auto plain=[&](const Draw &d){
+                const auto &st=d.state;
+                return !(scaled() && st.order>=MenuOrder && st.screen) && !st.shadowVolume && !st.reflectionSample && !st.refractionSample &&
+                       !st.screenCopy && !(glowOn && st.order==glow.order);
+            };
+            std::size_t bestS=0,bestE=0;
+            for(std::size_t i=0;i<limit;){
+                if(!plain(frame.draws[i])){++i;continue;}
+                std::size_t j=i+1;
+                while(j<limit && frame.draws[j].state.order==frame.draws[i].state.order && plain(frame.draws[j]))++j;
+                if(j-i>bestE-bestS){bestS=i;bestE=j;}
+                i=j;
+            }
+            std::size_t target=bestE>bestS+1?std::min(bestE-bestS-1,bestE/2):0;
+            if(balance232 && bestE>bestS+1){
+                // v232 (CELOSIA_DIAG_NO_BALANCE232=1: off; v230's run: this thread reached the split in 1.1 ms and waited
+                // 1.9 ms: the background draws before it are skipped here, drawn in the sky pass): the split where the
+                // draws recorded before it (a failure pass counted twice) match the helper's.
+                auto weight=[&](const Draw &d)->std::size_t{
+                    const auto &st=d.state;
+                    if((skyActive && st.background) || st.reflectionSource || d.faint)return 0;
+                    return (d.bgMainEmpty?0u:1u)+(needsAlphaFailurePass(st,d.mesh->minAlpha,d.texture->minAlpha)?1u:0u);
+                };
+                std::size_t total=0;for(std::size_t i=0;i<bestE;++i)total+=weight(frame.draws[i]);
+                std::size_t helperWeight=0,from=bestE;
+                while(from>bestS+1 && helperWeight*2<total){--from;helperWeight+=weight(frame.draws[from]);}
+                target=helperWeight>=300?bestE-from:0;
+            }
+            if(target>=300 && startHelper()){
+                helperFrom=bestE-target;helperTo=bestE;
+                const std::size_t slotIndex=std::size_t(&frame-frames.data());
+                const std::size_t need=target*2048+262144;
+                try{
+                    if(!helperBlocks[slotIndex] || helperBlocks[slotIndex]->bytes<need)helperBlocks[slotIndex]=std::make_shared<Buffer>(device,need+need/2,allocationBudget);
+                    if(!helperSpare[slotIndex])helperSpare[slotIndex]=std::make_shared<Buffer>(device,1u<<20,allocationBudget);
+                    helperFrame=&frame;helperSpareUsed=false;
+                    {
+                        std::lock_guard<std::mutex> lock(helperMutex);
+                        helperJob=HelperJob{};helperJob.draws=&frame.draws;helperJob.from=helperFrom;helperJob.to=helperTo;helperJob.prepass=&prepass;
+                        helperJob.sky=skyActive;helperJob.samplesMulti=msaa>1?3:0;helperJob.done=false;helperBusy=true;
+                    }
+                    helperJob.postNs=armTicksToNs(armGetSystemTick());
+                    helperWake.notify_one();helperPosted=true;
+                }catch(const std::exception &e){std::fprintf(stderr,"[par229] helper memory: %s\n",e.what());helperFailed=true;}
+            }
+        }
+        lap231(8);
+        const uint64_t loopStartNs=armTicksToNs(armGetSystemTick());uint64_t splitNs=0,splitDoneNs=0; // v230
+        emitNs230=0;emitCalls230=0;
+        const bool heavy230=frame.draws.size()>=parallelMin;
+        auto helperWait=[&]{
+            std::unique_lock<std::mutex> lock(helperMutex);helperDone.wait(lock,[this]{return helperJob.done;});helperBusy=false;
+        };
         for (std::size_t drawIndex=0;drawIndex<frame.draws.size();++drawIndex) {
+            if(helperPosted && drawIndex==helperFrom){ // v229: the helper's run
+                helperPosted=false;
+                const bool sameSamples=(boundSamplesMulti!=0)==(msaa>1);
+                splitNs=armTicksToNs(armGetSystemTick());
+                helperWait();
+                splitDoneNs=armTicksToNs(armGetSystemTick());
+                emitHelper230+=helperJob.emitNs;
+                if(helperJob.endNs>helperJob.startNs){t230[5]+=helperJob.endNs-helperJob.startNs;t230[6]+=helperJob.startNs>helperJob.postNs?helperJob.startNs-helperJob.postNs:0;++t230h;}
+                if(sameSamples && helperJob.list){
+                    dkQueueSubmitCommands(queue,tcFinish());
+                    dkQueueSubmitCommands(queue,helperJob.list);
+                    loadCaches(helperJob.out);
+                    ++parallelFrames;lastParallelDraws=helperTo-helperFrom;
+                    drawIndex=helperTo-1;continue;
+                }
+                ++parallelFallbacks; // recorded here instead (the helper's list dropped)
+            }
             const auto &draw=frame.draws[drawIndex];
             if(scaled() && draw.state.order>=MenuOrder && draw.state.screen && !draw.state.shadowVolume){menuDraws.push_back(drawIndex);continue;}
+            if(lightPending && draw.state.order>=lightOrder){ // v191
+                lightPending=false;
+                if(shadows.pending && shadows.resolveBefore(draw.state.order)){markSegment(GpuSegment::Shadow);resolveShadows(shadows.amount,slot);shadows.clear();markDrawTime(-4);}
+                markSegment(GpuSegment::Screen);runLighting(slot,lightProj);markDrawTime(-5);
+            }
             effectsBefore(draw.state.order); // v177
             if(glowState==3 && draw.state.order==glow.order)continue;
             if(draw.state.reflectionSource)continue; // v178: drawn into the mirror (drawMirror)
@@ -2370,6 +3048,8 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             }
             if(skyActive && draw.state.background)continue;
             const bool failure=needsAlphaFailurePass(draw.state,draw.mesh->minAlpha,draw.texture->minAlpha);
+            if(attributeCoverage && area>=0.5f && bigDraws215.size()<512) // v215 diagnosis: the screen-filling draws
+                bigDraws215.push_back({area,uint32_t(drawIndex),failure});
             if(attributeCoverage){
                 if(draw.state.screen || draw.state.background)coverage.backdrop+=area;
                 else if(canUseOpaqueFragment(draw.state,draw.mesh->minAlpha,draw.texture->minAlpha,false))coverage.opaque+=area;
@@ -2381,13 +3061,17 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             // pixels are written alike (same colour mask, blend and shader colour), so the draw is one pass
             // without the test, in primitive order as on the GS. Pixels the pre-pass covers are drawn over
             // later by the same opaque draws either way. CELOSIA_DIAG_NO_BG_ALPHA_MERGE=1 reverts.
-            if(failure && mergeBgAlpha && diagGpuMode==0 && draw.state.background && !draw.state.shadowVolume && (draw.state.alphaTest&1) &&
+            // v213 (effects optimisation; the rain and mist layers drew ~70 screens twice a frame): the same for every
+            // draw whose two halves write no depth (world and screen draws too), CELOSIA_DIAG_NO_ALPHA_MERGE213=1 reverts.
+            static const bool mergeAll213=std::getenv("CELOSIA_DIAG_NO_ALPHA_MERGE213")==nullptr;
+            if(failure && mergeBgAlpha && diagGpuMode==0 && (draw.state.background || mergeAll213) && !draw.state.shadowVolume && (draw.state.alphaTest&1) &&
                ((draw.state.alphaTest>>12)&3)==1 && !(pipelineKey(draw.state,false).depth&2) && !(pipelineKey(draw.state,true).depth&2)){
                 Draw merged=draw;merged.state.alphaTest=0;++lastMergedBgAlpha;
+                if(!draw.state.background)++lastMergedAlpha213;
                 // v170a: the merged pass draws every triangle (the split halves are for the two-pass forms).
                 if(merged.wholeMesh)merged.mesh=merged.wholeMesh;
                 merged.mainEmpty=merged.failureEmpty=merged.bgMainEmpty=false;merged.failureMesh=nullptr;
-                markSegment(GpuSegment::Backdrop);
+                markSegment(draw.state.background?GpuSegment::Backdrop:draw.state.screen?GpuSegment::Screen:GpuSegment::Generic);
                 emitDraw(merged,false,prepass.farBackdrop(drawIndex,draw.state));
                 markDrawTime(int(drawIndex)*4);
                 continue;
@@ -2398,6 +3082,25 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             }
             markSegment(draw.state.background?GpuSegment::Backdrop:draw.state.screen?GpuSegment::Screen:
                 canUseOpaqueFragment(draw.state,draw.mesh->minAlpha,draw.texture->minAlpha,false)?GpuSegment::Opaque:GpuSegment::Generic);
+            {
+                // v212 diagnosis (leaves drawn over the ground, Wander and Agro; their camera is the world's): a world
+                // model under the models' alpha test (AFAIL FB_ONLY) whose texels or vertices mostly fail it is drawn
+                // without depth: what is drawn after it (the particles, layer 18) is not hidden by it. Each such texture
+                // once (at most 40), with its share of passing texels.
+                const auto &st=draw.state;
+                if(draw.mesh && draw.texture && !st.screen && !st.background && (st.alphaTest&1) && ((st.alphaTest>>12)&3)==1 && st.order>=2u && st.order<18u){
+                    const unsigned full=draw.texture->fullTexels,vtx=draw.mesh->maxAlpha;
+                    if(full<600u || vtx<64u){
+                        static std::vector<const void*> told;
+                        if(told.size()<40 && std::find(told.begin(),told.end(),draw.texture.get())==told.end()){
+                            told.push_back(draw.texture.get());
+                            std::fprintf(stderr,"[alpha212] layer %u blend %u texture %ux%u passing texels %u/1000 clear %u/1000 tex alpha %u..%u vertex alpha max %u\n",
+                                st.order,unsigned(st.blend),unsigned(draw.texture->width),unsigned(draw.texture->height),full,unsigned(draw.texture->clearTexels),
+                                unsigned(draw.texture->minAlpha),unsigned(draw.texture->maxAlpha),vtx);
+                        }
+                    }
+                }
+            }
             if(!draw.bgMainEmpty)emitDraw(draw,false,prepass.farBackdrop(drawIndex,draw.state)); // v170a
             markDrawTime(int(drawIndex)*4);
             // v113: 19 (j) each screen draw 4 more times, the same state, in the prepass segment (measures only).
@@ -2408,14 +3111,63 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             }
             if (failure && diagGpuMode!=1) {markSegment(GpuSegment::Failure);emitDraw(draw, true);markDrawTime(int(drawIndex)*4+1);}
         }
+        if(helperPosted){helperWait();++parallelFallbacks;helperPosted=false;} // v229 (never reached: the loop meets it)
+        if(heavy230){ // v230
+            const uint64_t loopEndNs=armTicksToNs(armGetSystemTick());
+            t230[0]+=loopStartNs-recordStart;
+            if(splitNs){t230[1]+=splitNs-loopStartNs;t230[2]+=splitDoneNs-splitNs;t230[3]+=loopEndNs-splitDoneNs;}
+            else t230[1]+=loopEndNs-loopStartNs;
+            loopEnd230=loopEndNs;++t230n;emitMain230+=armTicksToNs(emitNs230);emitCallsMain230+=emitCalls230;
+        }else loopEnd230=0;
+        if(lightPending){ // v191: no draw past the 3D world
+            if(shadows.pending){markSegment(GpuSegment::Shadow);resolveShadows(shadows.amount,slot);shadows.clear();markDrawTime(-4);}
+            markSegment(GpuSegment::Screen);runLighting(slot,lightProj);markDrawTime(-5);
+        }
         effectsBefore(~0u); // v177: the effects past the last draw
         {
             static uint32_t fxFrames=0;
+            if(fxFrames%600u==599u && celosia::live::settings().lighting.load(std::memory_order_relaxed))
+                std::fprintf(stderr,"[light191] passes %u, left out %u (msaa %u, scene %ux%u, fog %d %.1f..%.1f order %u)\n",
+                             lastLights,lastLightDrops,msaa,rw,rh,int(fog.enabled),fog.start,fog.start+fog.width,fog.order);
+            if(eyes234 && fxFrames%600u==599u){ // v234 (diagnostics): the 24 most drawn
+                std::vector<Eyes234> seen;
+                {std::lock_guard<std::mutex> lock(eyesMutex234);for(auto &kv:eyesSeen234)seen.push_back(kv.second);eyesSeen234.clear();}
+                std::sort(seen.begin(),seen.end(),[](const Eyes234 &a,const Eyes234 &b){return a.draws>b.draws;});
+                std::fprintf(stderr,"[eyes234] glow %d tint %.2f %.2f %.2f amounts %.2f %.2f rounds %d order %u; %zu kinds\n",int(glow.enabled),
+                    glow.tint[0],glow.tint[1],glow.tint[2],glow.amountA,glow.amountB,glow.rounds,glow.order,seen.size());
+                for(std::size_t i=0;i<seen.size() && i<24;++i){const Eyes234 &e=seen[i];
+                    std::fprintf(stderr,"[eyes234]  order %u blend %u screen %u draws %u tex %ux%u%s rgb %u %u %u vtx %u %u %u %u half %u\n",e.order,e.blend,
+                        e.screen,e.draws,e.w,e.h,e.replaced?" pack":"",e.tex[0],e.tex[1],e.tex[2],e.vtx[0],e.vtx[1],e.vtx[2],e.vtx[3],e.half);
+                    std::fprintf(stderr,"[eyes234]    lit %u fresnel %u mask %x opacity %.2f atest %04x texmaxa %u lights %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f | amb %.2f %.2f %.2f\n",
+                        e.lit,e.fresnel,e.mask,e.opacity,e.alphaTest,e.texMaxA,e.lights[0],e.lights[1],e.lights[2],e.lights[4],e.lights[5],e.lights[6],
+                        e.lights[8],e.lights[9],e.lights[10],e.lights[12],e.lights[13],e.lights[14]);}
+            }
             if(++fxFrames%600u==0u)
                 std::fprintf(stderr,"[fx177] blurs %u, depth of field %u, glow %u, left out %u; screen copies %u (%u left out); mirrors %u (%u draws)\n",
                              lastBlurs,lastDofs,lastGlows,lastEffectDrops,lastScreenCopies,lastScreenCopyDrops,lastMirrors,lastMirrorDraws);
         }
         if(attributeCoverage)lastCoverage=coverage;
+        // v215 diagnosis (the rain forest: ~70 screens of generic and of failure draws): on a counted frame with over
+        // 20 screens of generic draws, the 14 largest draws (at most 12 such frames, 300 frames apart).
+        if(attributeCoverage){
+            static uint32_t told=0,lastTold=0;
+            if(coverage.generic>20.0f && told<12 && submittedFrames-lastTold>=300){
+                ++told;lastTold=submittedFrames;
+                std::sort(bigDraws215.begin(),bigDraws215.end(),[](const BigDraw215 &a,const BigDraw215 &b){return a.area>b.area;});
+                std::fprintf(stderr,"[cover215] frame %u generic %.1f failure %.1f screens, %zu draws over half a screen\n",submittedFrames,coverage.generic,coverage.failure,bigDraws215.size());
+                for(size_t k=0;k<bigDraws215.size() && k<14;++k){
+                    const auto &d=frame.draws[bigDraws215[k].index];const auto &st=d.state;
+                    std::fprintf(stderr,"[cover215]  area %.2f order %u blend %u screen %d bg %d atest %u mode %u ref %u afail %u depth %u/%u fail %d opacity %.2f tex %ux%u (alpha %u..%u) va %u..%u tris %u fog %d lit %d fresnel %d grid %ux%u clear %u hd %d\n", // v222: + lighting, alpha grid, clear texels
+                        bigDraws215[k].area,st.order,unsigned(st.blend),int(st.screen),int(st.background),unsigned(st.alphaTest&1),unsigned((st.alphaTest>>1)&7),
+                        unsigned((st.alphaTest>>4)&255),unsigned((st.alphaTest>>12)&3),unsigned(pipelineKey(st,false).depth),unsigned(pipelineKey(st,true).depth),
+                        int(bigDraws215[k].failure),double(st.opacity),d.texture?unsigned(d.texture->width):0u,d.texture?unsigned(d.texture->height):0u,
+                        d.texture?unsigned(d.texture->minAlpha):0u,d.texture?unsigned(d.texture->maxAlpha):0u,d.mesh?unsigned(d.mesh->minAlpha):0u,d.mesh?unsigned(d.mesh->maxAlpha):0u,
+                        d.mesh?d.mesh->count/3u:0u,int(st.fogged),int(st.lit),int(st.fresnel),d.texture?unsigned(d.texture->gridW):0u,
+                        d.texture?unsigned(d.texture->gridH):0u,d.texture?unsigned(d.texture->clearTexels):0u,d.texture?int(d.texture->replaced):0);
+                }
+            }
+        }
+        bigDraws215.clear();
         if(shadows.pending){markSegment(GpuSegment::Shadow);resolveShadows(shadows.amount,slot);markDrawTime(-4);}
         if(!bloomDone){deferComposite=resolvedTail && msaa>1 && scaled() && diagGpuMode==0;markSegment(GpuSegment::Screen);runBloom(slot);markDrawTime(-5);}
         // v112 fill calibration (CELOSIA_DIAG_GPU_CYCLE d e f g = modes 13-16; measures only): 8 full-screen
@@ -2485,7 +3237,7 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
             // 90 / 120 per second: on a 120 Hz display a 60 mode image stays two refreshes, so the real frames
             // stay at 30); when the real frames come slower, the generated one gets half of the real interval.
             const double refreshNs=1000.0*double(std::max<uint32_t>(4000u,live.refreshUs.load(std::memory_order_relaxed)));
-            const int mode=std::clamp(live.frameGen.load(std::memory_order_relaxed),1,2); // v173s: no 120 mode
+            const int mode=std::clamp(live.frameGen.load(std::memory_order_relaxed),1,3); // v242: 120 mode back
             const int fgInterval=std::max(1,int(1e9/double(mode==1?60:(mode==2?90:120))/refreshNs+0.5));
             const int fgIntervalGen=std::clamp(int(fgRealEma*0.5/refreshNs+0.5),fgInterval,4);
             // Its GPU stages, two real frames back (done: the frame before waited for it), every 300 frames.
@@ -2647,6 +3399,7 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
         }
         dkCmdBufReportCounter(commands,DkCounter_Timestamp,frame.gpuReports->gpu()+16);
         recordNs=armTicksToNs(armGetSystemTick())-recordStart;
+        if(loopEnd230)t230[4]+=recordStart+recordNs-loopEnd230; // v230
         // v173h: with frame generation the real picture is read from the image its present job shows (the
         // generation's input or dispReal), not the swapchain image (v172: no capture, photo mode saved nothing).
         if (captureRequested && (!pendingJobValid || pendingJob.real || dispReal[pendingJob.k])) {
@@ -2808,6 +3561,24 @@ void DekoBackend::endFrame(uint32_t width, uint32_t height) {
                         rt.out*k,rt.draw*k,rt.mesh*k,rt.tex*k,rt.fence*k,rt.up*k,rt.rec*k,rt.sub*k,rt.draws*k,rt.sort*k);rt=RtSums{};}
                 // v165: the share of material rows pushed (the rest unchanged since the previous push).
                 if(pushRowsAll){std::fprintf(log," | push165 %.1f",100.0*double(pushRowsSent)/double(pushRowsAll));pushRowsSent=pushRowsAll=0;}
+                // v229: frames recorded on two threads / helper runs dropped / the last run's draws / frames without the pre-pass
+                std::fprintf(log," | par229 %llu fb %llu last %llu nopp %llu",(unsigned long long)parallelFrames,(unsigned long long)parallelFallbacks,
+                    (unsigned long long)lastParallelDraws,(unsigned long long)prepassSkipped);
+                parallelFrames=parallelFallbacks=prepassSkipped=0;
+                if(t230n){const double k=1e-6/t230n,kh=t230h?1e-6/t230h:0.0; // v230: ms per heavy frame; helper per run
+                    std::fprintf(log," | t230 pre %.2f loopA %.2f wait %.2f loopB %.2f post %.2f helper %.2f lat %.3f n %u h %u",
+                        t230[0]*k,t230[1]*k,t230[2]*k,t230[3]*k,t230[4]*k,t230[5]*kh,t230[6]*kh,t230n,t230h);
+                    std::fprintf(log," emit main %.2f (%.0f calls) helper %.2f",emitMain230*k,double(emitCallsMain230)/t230n,emitHelper230*kh);
+                    std::fprintf(log," | t231 sort %.2f always %.2f faint %.2f clip %.2f split %.2f never %.2f sky %.2f (%.0f bg draws) prepass %.2f scans %.2f",
+                        t231[0]*k,t231[1]*k,t231[2]*k,t231[3]*k,t231[4]*k,t231[5]*k,t231[6]*k,double(bgDraws231)/t230n,t231[7]*k,t231[8]*k);
+                    std::fill(std::begin(t231),std::end(t231),0);bgDraws231=0;
+                    std::fprintf(log," | t232 check %.2f lookup %.2f build %.2f (%.0f draw calls)",t232[0]*k,t232[1]*k,t232[2]*k,double(drawCalls232)/t230n);
+                    std::fill(std::begin(t232),std::end(t232),0);drawCalls232=0;
+                    std::fill(std::begin(t230),std::end(t230),0);t230n=t230h=0;emitMain230=emitHelper230=emitCallsMain230=0;}
+                std::fprintf(log," | merge213 %u",shownMergedAlpha213); // v213: the last frame's merged non-background alpha draws
+                std::fprintf(log," | noaniso223 %u",shownNoAniso223); // v223: the last frame's draws without anisotropy
+                std::fprintf(log," | a2c217 left %u",shownA2cLeft217); // v217: the last frame's soft-edge draws, action.order:count
+                for(unsigned a=0;a<4;++a)for(unsigned o=0;o<16;++o)if(shownA2c217[a][o])std::fprintf(log," %u.%u:%u",a,o,shownA2c217[a][o]);
                 if(!slowFrames.empty()){std::fprintf(log," | slow%s",slowFrames.c_str());slowFrames.clear();}
                 std::fputc(10,log);
                 std::fclose(log);

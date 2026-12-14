@@ -7,6 +7,7 @@
 #include <psp2/io/stat.h>
 #endif
 #include <algorithm>
+#include <cstring>
 #include <cctype>
 
 namespace
@@ -353,6 +354,7 @@ namespace
     }
 #endif
 
+    bool readHostRange(const std::filesystem::path &path, uint64_t offsetBytes, uint8_t *dst, size_t byteCount); // v193 (LANG.PAK)
     bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut)
     {
         const std::string key = cdPathKey(ps2Path);
@@ -427,6 +429,38 @@ namespace
         g_nextPseudoLbn += entry.sectors + 1;
         g_cdFilesByKey.emplace(key, entry);
         entryOut = entry;
+        if (toLowerAscii(path.filename().string()) == "nico.dat")
+        {
+            // v193: the PAL disc's languages (tools/switch/make-lang-pack.py's LANG.PAK, beside NICO.DAT): mapped
+            // right after NICO.DAT, at the sector its header names (the unit of the game's segment entries, relative
+            // to NICO.DAT's start); sotc_lang.cpp points the game's language segments there. Absent: nothing changes.
+            const std::filesystem::path pack = path.parent_path() / "LANG.PAK";
+            uint64_t packBytes = 0;
+            uint8_t head[32] = {};
+            if (hostFileSize(pack, packBytes) && readHostRange(pack, 0, head, sizeof(head)) && std::memcmp(head, "CNXLANG1", 8) == 0)
+            {
+                uint32_t base = 0, nicoLow = 0, nicoHigh = 0;
+                std::memcpy(&base, head + 20, 4);
+                std::memcpy(&nicoLow, head + 24, 4);
+                std::memcpy(&nicoHigh, head + 28, 4);
+                const uint64_t nicoBytes = (static_cast<uint64_t>(nicoHigh) << 32) | nicoLow;
+                if (nicoBytes == sizeBytes && base >= entry.sectors)
+                {
+                    CdFileEntry lang;
+                    lang.hostPath = pack;
+                    lang.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(packBytes, 0xFFFFFFFFu));
+                    lang.baseLbn = entry.baseLbn + base;
+                    lang.sectors = sectorsForBytes(packBytes);
+                    g_nextPseudoLbn = std::max(g_nextPseudoLbn, lang.baseLbn + lang.sectors + 1);
+                    g_cdFilesByKey.emplace(key + "|lang.pak", lang);
+                    std::cerr << "[lang] LANG.PAK mapped at LBN 0x" << std::hex << lang.baseLbn << " (NICO.DAT 0x" << entry.baseLbn
+                              << " + 0x" << base << "), " << std::dec << lang.sectors << " sectors" << std::endl;
+                }
+                else
+                    std::cerr << "[lang] LANG.PAK made for another NICO.DAT (" << nicoBytes << " bytes, this one " << sizeBytes
+                              << "): not used" << std::endl;
+            }
+        }
         g_lastCdError = 0;
         return true;
     }

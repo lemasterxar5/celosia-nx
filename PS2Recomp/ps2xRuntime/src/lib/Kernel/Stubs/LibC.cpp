@@ -171,6 +171,31 @@ namespace ps2_stubs
         uint32_t destAddr = getRegU32(ctx, 4); // $a0
         uint32_t srcAddr = getRegU32(ctx, 5);  // $a1
         uint32_t size = getRegU32(ctx, 6);     // $a2
+        if (size > PS2_RAM_SIZE)
+        {
+            // v193f: where a runaway copy comes from (the language segments' hang): ra, the arguments and the
+            // code-looking words on the guest stack (the callers' return addresses), the first 8 times.
+            static int s_told = 0;
+            if (s_told < 8)
+            {
+                ++s_told;
+                const uint32_t sp = getRegU32(ctx, 29);
+                std::fprintf(stderr, "[memcpy-big] dst %08x src %08x size %08x ra %08x sp %08x stack:", destAddr, srcAddr, size,
+                             getRegU32(ctx, 31), sp);
+                int shown = 0;
+                for (uint32_t a = sp; a < sp + 0x400u && a + 4u <= PS2_RAM_SIZE && shown < 16; a += 4u)
+                {
+                    uint32_t w = 0;
+                    std::memcpy(&w, rdram + a, 4);
+                    if (w >= 0x00100000u && w < 0x01600000u && (w & 3u) == 0u)
+                    {
+                        std::fprintf(stderr, " %08x", w);
+                        ++shown;
+                    }
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
         size = sanitizeMemTransferSize(size, "memcpy");
 
         if (size <= kInlineBytes && size != 0u)

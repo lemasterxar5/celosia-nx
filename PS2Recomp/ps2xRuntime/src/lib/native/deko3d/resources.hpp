@@ -81,10 +81,11 @@ struct Image {
     DkImage image{};
     Image(DkDevice device, uint32_t width, uint32_t height,
           DkImageFormat format, uint32_t flags, std::shared_ptr<AllocationBudget> budget,
-          uint32_t levels = 1, const std::shared_ptr<BufferPool> &pool = {}, DkMsMode samples = DkMsMode_1x, bool zeroFill = false) {
+          uint32_t levels = 1, const std::shared_ptr<BufferPool> &pool = {}, DkMsMode samples = DkMsMode_1x, bool zeroFill = false,
+          DkImageType type = DkImageType_2D) { // v191: type (2DMS for the depth read by the lighting)
         DkImageLayoutMaker maker;
         dkImageLayoutMakerDefaults(&maker, device);
-        maker.format = format; maker.flags = flags; maker.msMode = samples;
+        maker.type = type; maker.format = format; maker.flags = flags; maker.msMode = samples;
         maker.dimensions[0] = width; maker.dimensions[1] = height;
         maker.mipLevels = levels;
         DkImageLayout layout;

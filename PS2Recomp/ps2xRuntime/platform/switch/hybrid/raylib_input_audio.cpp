@@ -114,6 +114,14 @@ void pollSwitchInput()
         input.buttons=(b&~uint64_t(HidNpadButton_A|HidNpadButton_B|HidNpadButton_X|HidNpadButton_Y))|
             swap(HidNpadButton_A,HidNpadButton_B)|swap(HidNpadButton_X,HidNpadButton_Y);
     }
+    // v196 (the user's request): the camera's (right stick) axes inverted for the game (menu "invertx" / "inverty").
+    if(celosia::live::settings().invertCameraX.load(std::memory_order_relaxed))input.sticks[2]=-input.sticks[2];
+    if(celosia::live::settings().invertCameraY.load(std::memory_order_relaxed))input.sticks[3]=-input.sticks[3];
+    // v212 (Extras > mirror mode): the world is drawn mirrored, so both sticks' X axes are mirrored for the game too.
+    if(celosia::live::settings().mirror.load(std::memory_order_relaxed)){input.sticks[0]=-input.sticks[0];input.sticks[2]=-input.sticks[2];}
+    // v197: first person looks with the right stick (the inversion above included).
+    celosia::live::settings().fpLookX.store(input.sticks[2],std::memory_order_relaxed);
+    celosia::live::settings().fpLookY.store(input.sticks[3],std::memory_order_relaxed);
 }
 bool IsKeyDown(int){return false;}
 bool IsKeyPressed(int){return false;}

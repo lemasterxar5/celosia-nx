@@ -104,6 +104,8 @@ namespace sotc_native
     void immArm128(std::vector<uint64_t> *rec);
 }
 
+namespace fp197 { bool nearOff(); bool rigidAtEye(float distance, uint32_t model); bool skipDraw(uint32_t object); void drawing(uint32_t object); } // decomp_firstperson197.cpp (v198, v202, v204, v205)
+
 namespace decomp_walk
 {
     using sotc_decomp::returnTo;
@@ -897,7 +899,12 @@ namespace decomp_walk
             std::memcpy(&bits, &ctx->vu0_q, 4);
             return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(bits)));
         };
-        if (m.u32(kLodOn) != 0u)
+        // v198: first person draws the models near the eye; v202: but the rigid ones at the eye (Wander's head) stay hidden
+        if (m.u32(kLodOn) != 0u &&
+            (!fp197::nearOff() || fp197::rigidAtEye(std::sqrt((m.f32(s3 + 0x30u) - m.f32(s4 + 0x140u)) * (m.f32(s3 + 0x30u) - m.f32(s4 + 0x140u)) +
+                                                              (m.f32(s3 + 0x34u) - m.f32(s4 + 0x144u)) * (m.f32(s3 + 0x34u) - m.f32(s4 + 0x144u)) +
+                                                              (m.f32(s3 + 0x38u) - m.f32(s4 + 0x148u)) * (m.f32(s3 + 0x38u) - m.f32(s4 + 0x148u))),
+                                                    m.u32(s1 + 8u))))
         {
             const uint32_t lodRecord = m.u32(s1 + 8u);
             f0 = 0.0f;
@@ -1302,7 +1309,8 @@ namespace decomp_walk
                 level = -2.0f;
                 done = true;
             }
-            if (!done && hu(rdram, kLodOn) != 0u)
+            if (!done && hu(rdram, kLodOn) != 0u &&
+                (!fp197::nearOff() || fp197::rigidAtEye(dist3(M[3].x - eye.x, M[3].y - eye.y, M[3].z - eye.z), hu(hd, 8u)))) // v198 / v202: first person
             {
                 const float far = hf(lod, 0x30u);
                 if (0.0f < far && dist3(M[3].x - eye.x, M[3].y - eye.y, M[3].z - eye.z) < far)
@@ -4330,10 +4338,14 @@ namespace decomp_walk
                     g.a(5, obj);
                     g.a(4, s6);
                     const uint64_t t0_ = wprof::now();
-                    if (draw == kDisp)
+                    fp197::drawing(obj); // v205: the object whose draw callback runs (first person learns Wander's)
+                    if (fp197::skipDraw(obj))
+                        ; // v204 / v205: first person, Wander's visible object not drawn
+                    else if (draw == kDisp)
                         g.callNative(dispLayoutObjModel, kDisp, 0x010F5754u, sp);
                     else
                         g.call(draw, 0x010F5754u, sp);
+                    fp197::drawing(0u);
                     if (wp) { wprof::add('D', draw, sotc_prof::ticks() - t0_); ++wprof::g_cnt[4]; }
                 }
                 else

@@ -40,6 +40,7 @@ void DekoBackend::commitFrameMesh(uint64_t id, uint32_t count, uint32_t indexCou
         mesh->indices=vertexStorage(indexBytes,mesh->indexOffset,true);
         std::memcpy(static_cast<uint8_t *>(mesh->indices->cpu())+mesh->indexOffset,scratchIndices.data(),indexBytes);
         mesh->count = count; mesh->indexCount = indexCount; mesh->transient = true;
+        if(eyes234)meanVertexColour234(*mesh,scratchVertices.data(),count); // v234 (diagnostics)
         // v170: the faint ones only, as v168. v169 copied every frame mesh up to 1024 vertices, every frame (a heap
         // vector each): +1.4 ms of the render thread's record (3.9 -> 5.3 ms) for 0-4 clipped draws a frame;
         // clipToTexture now copies a frame mesh itself, only when a draw of it passes every other test.

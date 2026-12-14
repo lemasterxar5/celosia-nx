@@ -50,6 +50,14 @@ namespace sotc_cheats
         // equipped.
         constexpr Line kItems[] = {{0x011E005Au, 0xFFu}, {0x011E005Bu, 0xFFu}, {0x011E005Cu, 0xFFu}, {0x011E005Du, 0xFFu},
                                    {0x011E005Eu, 0xFFu}, {0x011E005Fu, 0xFFu}, {0x011E0060u, 0xFFu}, {0x011E0061u, 0xFFu}};
+        // v192 (user: the cheat that equipped every item, back as its own option): v170a's code as it acted here -- every
+        // item owned (0x011E005A-61) and selected (0x011E0062-67) -- but the invisibility cloak (item 7: 0x011E0062 bit 7,
+        // equipmentInvisibilityCloak -> _omakeSelectFlagChk(7)) left off, so Wander stays drawn (and the repair below,
+        // which needs 0x62-67 all set, never undoes it).
+        constexpr Line kEquip[] = {{0x011E005Au, 0xFFu}, {0x011E005Bu, 0xFFu}, {0x011E005Cu, 0xFFu}, {0x011E005Du, 0xFFu},
+                                   {0x011E005Eu, 0xFFu}, {0x011E005Fu, 0xFFu}, {0x011E0060u, 0xFFu}, {0x011E0061u, 0xFFu},
+                                   {0x011E0062u, 0x7Fu}, {0x011E0063u, 0xFFu}, {0x011E0064u, 0xFFu}, {0x011E0065u, 0xFFu},
+                                   {0x011E0066u, 0xFFu}, {0x011E0067u, 0xFFu}};
         constexpr Line kColossus15[] = {{0xE00AF7BFu, 0x0013D85Cu}, {0x012D9BC0u, 0x0000000Eu}, {0x012D9800u, 0x00000000u},
                                         {0x012D9B5Cu, 0x000000EFu}, {0x012D9B5Bu, 0x000000FFu}, {0x012D9B5Du, 0x000000FFu},
                                         {0x012D9B55u, 0x00000080u}, {0x012D9B56u, 0x00000080u}, {0x112D9B58u, 0x0000FDFCu},
@@ -63,6 +71,7 @@ namespace sotc_cheats
             {"all items", kItems, 8, 0x011E005Cu, -1},
             {"story skip to colossus 15 (R1 + down)", kColossus15, 11, 0x012D9BC0u, -1},
             {"story skip to colossus 16 (R1 + left)", kColossus16, 8, 0x012D9BC0u, -1},
+            {"all items equipped", kEquip, 14, 0x011E0062u, -1},
         };
         struct Stats
         {
@@ -220,7 +229,7 @@ namespace sotc_cheats
                 continue;
             Stats &st = g_stats[i];
             run(rdram, kCheats[i], st);
-            if (i == 2 && rd32(rdram, 0x011E0074u) == 0u)
+            if ((i == 2 || i == kEquipIndex) && rd32(rdram, 0x011E0074u) == 0u)
             {
                 // v171u: the pause menu's bonus items need the game cleared once too (pauseMenuScript: getGameClearCnt
                 // 0x011E0074 > 0, then GetNumOmakeItem > 0): with all items on, a count of 0 becomes 1

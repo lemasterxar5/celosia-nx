@@ -12,6 +12,9 @@
 // ./memcards) as Mcd001.ps2 / Mcd002.ps2. Slot 1 always holds a card (a blank,
 // unformatted one is created on first use); slot 2 only if its image exists.
 #include "Common.h"
+#if defined(__SWITCH__)
+#include "../../../../platform/switch/hybrid/live_settings.hpp" // v195: hard mode lock
+#endif
 
 namespace ps2_stubs
 {
@@ -432,7 +435,13 @@ namespace ps2_stubs
         Card *card = cardForSocket(socket);
         bool ok = card && data && count * kPageSize <= 0x2000 && writePages(*card, page, count, data);
         if (ok)
+        {
             g_lastWrite.assign(data, data + kPageSize);
+#if defined(__SWITCH__)
+            // v195: the game saves through libmc2 page writes (Mcd001.ps2), not sceMcWrite: the menu's hard mode may be turned off after it.
+            celosia::live::settings().memcardSaves.fetch_add(1, std::memory_order_relaxed);
+#endif
+        }
         if (traceMc2())
             std::cerr << "[mc2] WritePage socket=" << socket << " page=" << page << " count=" << count
                       << (ok ? "" : " FAILED") << std::endl;

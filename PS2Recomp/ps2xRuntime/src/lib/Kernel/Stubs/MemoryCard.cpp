@@ -1,5 +1,8 @@
 #include "Common.h"
 #include "MemoryCard.h"
+#if defined(__SWITCH__)
+#include "../../../../platform/switch/hybrid/live_settings.hpp" // v194: the game's saves counted (hard mode lock)
+#endif
 
 namespace ps2_stubs
 {
@@ -1294,6 +1297,14 @@ namespace ps2_stubs
                 if (!std::ferror(it->second.file))
                 {
                     std::fflush(it->second.file);
+#if defined(__SWITCH__)
+                    // v194: a save file written (its icon left out): the menu's hard mode may be turned off after it.
+                    std::string leaf = it->second.hostPath.filename().string();
+                    for (char &c : leaf)
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (leaf != "icon.sys")
+                        celosia::live::settings().memcardSaves.fetch_add(1, std::memory_order_relaxed);
+#endif
                 }
                 else
                 {

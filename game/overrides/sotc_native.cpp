@@ -43,6 +43,13 @@
 #include "sotc_worker.h"
 #include "sotc_texpack.h"
 #include "sotc_cheats.h"
+namespace fp197 // v198 (decomp_firstperson197.cpp): first person's head cut in the bone palettes
+{
+    void headCut(float *pal, uint32_t lo, uint32_t hi, uint32_t own);
+    void headCutVu(float *vu, uint32_t lo, uint32_t hi, uint32_t own);
+    void noHeadCut(bool on);
+    bool clothHidden(const float centre[3], uint32_t object); // v203: Wander's hair and cape
+}
 namespace char104 // round 104 (decomp_char104.cpp)
 {
     void install(PS2Runtime &runtime);
@@ -304,6 +311,39 @@ namespace sotc_native
         uint32_t v;
         std::memcpy(&v, g_ram + (addr & 0x1FFFFFCu), 4);
         return v;
+    }
+
+    // v241 (the colossi's grey eyes): texScaleClut (0x10aaa20; updateEyeWork calls it for the eyes, texScaleClutByName
+    // for others) writes the texture's palette times a colour (r, g, b, a floats at a1, each entry clamped to 0..255)
+    // into the texture's working palette, word(word(header + 0xC) + 0x40), the one the GS gets; the header's own
+    // palette (+0x18) stays as loaded (white for the eyes: blue on the PS2, orange when the colossus is angry).
+    // The headers it has scaled read their palette from there, as the PS2 draws them; the others as before.
+    // CELOSIA_DIAG_NO_SCALEDCLUT241=1 (SOTC_NO_SCALED_CLUT): the header's own palette for every texture.
+    constexpr uint32_t kScaledClutMax = 128u;
+    std::atomic<uint32_t> g_scaledHeaders[kScaledClutMax]{};
+    std::atomic<uint32_t> g_scaledCount{0};
+    std::atomic<uint32_t> g_scaledSerial{0}; // bumped at each texScaleClut call
+    bool scaledClutHeader(uint32_t header)
+    {
+        const uint32_t n = std::min(g_scaledCount.load(std::memory_order_acquire), kScaledClutMax);
+        for (uint32_t i = 0; i < n; ++i)
+            if (g_scaledHeaders[i].load(std::memory_order_relaxed) == header)
+                return true;
+        return false;
+    }
+    uint32_t clutOf(uint32_t header)
+    {
+        if (g_scaledCount.load(std::memory_order_relaxed) != 0u && scaledClutHeader(header))
+        {
+            const uint32_t object = word(header + 0xCu);
+            if (object && object < 0x2000000u)
+            {
+                const uint32_t clut = word(object + 0x40u);
+                if (clut && clut <= 0x2000000u - 1024u && (clut & 3u) == 0u)
+                    return clut;
+            }
+        }
+        return header + word(header + 0x18u);
     }
     float real(uint32_t addr)
     {
@@ -795,7 +835,7 @@ namespace sotc_native
         src.swizzleBits = g_ram[(header + 0x1Fu) & 0x1FFFFFFu];
         if (src.psm != 0x00u)
         {
-            const uint32_t clut = header + word(header + 0x18u);
+            const uint32_t clut = clutOf(header); // v241: the working palette of a scaled one
             const uint32_t entries = src.psm == 0x14u ? 16u : 256u;
             for (uint32_t i = 0; i < entries; ++i)
             {
@@ -1014,7 +1054,7 @@ namespace sotc_native
         const uint32_t pixelBytes = psm == 0x14u ? width * height / 2u : width * height;
         const auto sampleNow = [&]
         {
-            return sample(header + word(header + 0x14u), pixelBytes, 64u) ^ sample(header + word(header + 0x18u), psm == 0x14u ? 64u : 1024u, 16u) * 31u ^
+            return sample(header + word(header + 0x14u), pixelBytes, 64u) ^ sample(clutOf(header), psm == 0x14u ? 64u : 1024u, 16u) * 31u ^
                    format;
         };
         uint64_t key = 0;
@@ -1040,7 +1080,7 @@ namespace sotc_native
             // every frame. As packetId: a texture drawn the frame before,
             // never seen rewritten in place, is taken as it was; the full
             // sample comes round one frame in 16 (by address).
-            if (found && g_quickTextures && !memo.rewritten && memo.moveSerial == sotc_decomp::g_guestMoveSerial && memo.format == format && memo.frame + 1u >= g_frame && g_frame - memo.sampledAt < 16u &&
+            if (found && g_quickTextures && !memo.rewritten && !(g_scaledCount.load(std::memory_order_relaxed) && scaledClutHeader(header)) && memo.moveSerial == sotc_decomp::g_guestMoveSerial && memo.format == format && memo.frame + 1u >= g_frame && g_frame - memo.sampledAt < 16u &&
                 ((g_frame + (header >> 5)) & 15u) != 0u)
             {
                 key = memo.key;
@@ -1096,7 +1136,7 @@ namespace sotc_native
                              ++level, w /= 2u, h /= 2u)
                             bytes += psm == 0x00u ? w * h * 4u : (psm == 0x13u ? w * h : w * h / 2u);
                         uint64_t h = contentHash(header + word(header + 0x14u), bytes, 0x84222325cbf29ce4ull ^ format);
-                        h = contentHash(header + word(header + 0x18u), psm == 0x00u ? 0u : (psm == 0x14u ? 64u : 1024u), h ^ (noteRead(header + 0x1Fu, 1u), g_ram[(header + 0x1Fu) & 0x1FFFFFFu]));
+                        h = contentHash(clutOf(header), psm == 0x00u ? 0u : (psm == 0x14u ? 64u : 1024u), h ^ (noteRead(header + 0x1Fu, 1u), g_ram[(header + 0x1Fu) & 0x1FFFFFFu]));
                         const uint64_t fresh = (h & 0x03FFFFFFFFFFFFFFull) | (1ull << 58);
                         static uint64_t checks = 0, bad = 0;
                         ++checks;
@@ -1118,7 +1158,7 @@ namespace sotc_native
                 g_hashBytes[1] += bytes;
                 ++g_hashCalls[1];
                 uint64_t h = contentHash(header + word(header + 0x14u), bytes, 0x84222325cbf29ce4ull ^ format);
-                h = contentHash(header + word(header + 0x18u), psm == 0x00u ? 0u : (psm == 0x14u ? 64u : 1024u), h ^ (noteRead(header + 0x1Fu, 1u), g_ram[(header + 0x1Fu) & 0x1FFFFFFu]));
+                h = contentHash(clutOf(header), psm == 0x00u ? 0u : (psm == 0x14u ? 64u : 1024u), h ^ (noteRead(header + 0x1Fu, 1u), g_ram[(header + 0x1Fu) & 0x1FFFFFFu]));
                 key = (h & 0x03FFFFFFFFFFFFFFull) | (1ull << 58);
                 memo = {header, format, g_frame, sampled, key, g_frame, found && (memo.rewritten || changedInPlace), sotc_decomp::g_guestMoveSerial};
             }
@@ -1174,7 +1214,7 @@ namespace sotc_native
             // The scene recorder keeps each texture's PS2 source with it (the
             // CLUT's words hashed: 16 or 256 entries of 32 bits).
             const uint32_t clutBytes = psm == 0x00u ? 0u : (psm == 0x14u ? 64u : 1024u);
-            const uint64_t clut = clutBytes ? contentHash(header + word(header + 0x18u), clutBytes, 0xC1u) : 0u;
+            const uint64_t clut = clutBytes ? contentHash(clutOf(header), clutBytes, 0xC1u) : 0u;
             native_recorder::textureSource(key, header, psm, width, height, format, clut);
         }
         const auto finish = [key, width, height, header, psm](const std::vector<uint8_t> &rgba, uint32_t decoded)
@@ -1243,7 +1283,7 @@ namespace sotc_native
     {
         const uint32_t format = word(header + 0x1Cu), psm = format & 0x3Fu;
         const uint32_t width = 1u << ((format >> 16) & 0xFu), height = 1u << ((format >> 20) & 0xFu);
-        const uint32_t clut = header + word(header + 0x18u);
+        const uint32_t clut = clutOf(header);
         const uint32_t entries = psm == 0x14u ? 16u : 256u;
         uint32_t palette[256];
         if (psm != 0x00u)
@@ -1892,6 +1932,30 @@ namespace sotc_native
                     std::fprintf(stderr, "[surface] reg %02x = %016llx\n", r, static_cast<unsigned long long>(v));
             }
         }
+        // v238 (the colossi's grey eyes: what the GS gets for the glow layer's additive surfaces, as PCSX2 draws it):
+        // CELOSIA_DIAG_ADDREGS238=1 (SOTC_LOG_ADD_SURFACES): each additive surface's A+D registers once (64 at most).
+        if (reg == 0x42u)
+        {
+            static int8_t on = -1;
+            if (on < 0) on = std::getenv("SOTC_LOG_ADD_SURFACES") != nullptr;
+            if (on)
+            {
+                bool additive = false;
+                for (uint32_t q = s + 0x60u; q < s + 0xC0u; q += 16u)
+                    if (word(q + 8u) == 0x42u && (word(q) & 0xFFu) == 0x48u) additive = true;
+                static std::set<uint32_t> told;
+                if (additive && told.size() < 64 && told.insert(s).second)
+                {
+                    std::fprintf(stderr, "[addregs238] surface %08x", s);
+                    for (uint32_t q = s + 0x40u; q < s + 0xC0u; q += 16u)
+                    {
+                        const uint32_t r = word(q + 8u);
+                        if (r < 0x80u) std::fprintf(stderr, " %02x=%08x%08x", r, word(q + 4u), word(q));
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+            }
+        }
         for (uint32_t q = s + 0x60u; q < s + 0xC0u; q += 16u)
             if (word(q + 8u) == reg)
                 switch (word(q) & 0xFFu)
@@ -2185,6 +2249,8 @@ namespace sotc_native
         }
         palette.lo = lo;
         palette.hi = hi;
+        if (hi > lo)
+            fp197::headCutVu(vu.data(), lo, hi, own); // v198: first person, Wander's head not drawn
         return true;
     }
     // Round 32 (g_hookLean): readChainPalette's qwords lo..hi straight into
@@ -2259,6 +2325,7 @@ namespace sotc_native
             }
             p += n * 16u;
         }
+        fp197::headCut(out.data(), lo, hi, own); // v198: first person, Wander's head not drawn
         return true;
     }
 
@@ -2274,6 +2341,7 @@ namespace sotc_native
         uint8_t bones;
         float u, v;         // as native_renderer::Vertex has them:
         uint8_t r, g, b, a; // u, v, then the colour
+        float u2, v2;       // v239: the second texture's (two-texture surfaces: the colossi's eyes)
     };
     static_assert(offsetof(SkinBind, r) == offsetof(SkinBind, u) + 8u && offsetof(native_renderer::Vertex, u) == 24u &&
                       offsetof(native_renderer::Vertex, r) == 32u && sizeof(native_renderer::Vertex) == 36u,
@@ -2316,6 +2384,7 @@ namespace sotc_native
                 }
                 b.u = v.u, b.v = v.v;
                 b.r = v.r, b.g = v.g, b.b = v.b, b.a = v.a;
+                b.u2 = v.u2, b.v2 = v.v2; // v239
                 packet.bind.push_back(b);
             }
             packet.stripEnd.push_back(static_cast<uint32_t>(packet.bind.size()));
@@ -2347,7 +2416,7 @@ namespace sotc_native
     // A skinned packet's bind pose for the GPU (native_renderer::uploadSkinnedMesh):
     // the strip vertices, and the strips' triangles as indices (those with two
     // corners the same vertex left out: no matrix pulls them apart).
-    void uploadSkinned(uint64_t id, const SkinnedPacket &packet)
+    void uploadSkinned(uint64_t id, const SkinnedPacket &packet, bool second = false) // v239: second, the second texture's coordinates
     {
         static std::vector<native_renderer::SkinVertex> vertices;
         static std::vector<uint32_t> indices;
@@ -2359,7 +2428,7 @@ namespace sotc_native
             o = {};
             o.x = b.x, o.y = b.y, o.z = b.z;
             o.nx = b.nx, o.ny = b.ny, o.nz = b.nz;
-            o.u = b.u, o.v = b.v;
+            o.u = second ? b.u2 : b.u, o.v = second ? b.v2 : b.v;
             o.r = b.r, o.g = b.g, o.b = b.b, o.a = b.a;
             for (uint32_t k = 0; k < b.bones; ++k)
             {
@@ -2398,7 +2467,7 @@ namespace sotc_native
         const uint32_t *index = nullptr; // indexed: the indices (from `base`)
         uint32_t base = 0;
     };
-    PosedMesh poseSkinned(const SkinnedPacket &packet, const float *palette, native_renderer::Vertex *out)
+    PosedMesh poseSkinned(const SkinnedPacket &packet, const float *palette, native_renderer::Vertex *out, bool second = false) // v240: second, the second texture's coordinates
     {
         static std::vector<Posed> posed;
         const size_t count = packet.bind.size();
@@ -2459,7 +2528,7 @@ namespace sotc_native
             const SkinBind &src = packet.bind[i];
             o.x = p.p[0], o.y = p.p[1], o.z = p.p[2];
             o.nx = normal[0], o.ny = normal[1], o.nz = normal[2];
-            o.u = src.u, o.v = src.v;
+            o.u = second ? src.u2 : src.u, o.v = second ? src.v2 : src.v;
             o.r = src.r, o.g = src.g, o.b = src.b, o.a = src.a;
         };
         PosedMesh mesh;
@@ -2521,6 +2590,7 @@ namespace sotc_native
     std::unordered_map<uint64_t, SkinnedPacket> g_skinnedPackets; // by packet
     uint64_t g_skinnedPacketBytes = 0;                               // what they hold
     native_renderer::IdSet g_litPackets;                              // packets with normals
+    uint64_t g_skinSecond240[2]{}; // v240: skinned second-texture passes drawn (GPU-posed, CPU-posed)
     native_renderer::IdSet g_skinnedIds;                              // g_skinnedPackets' keys (most packets are not: no map lookup for them)
     uint64_t g_skinnedDraws = 0;                                       // this frame's skinned meshes
 
@@ -3971,6 +4041,9 @@ namespace sotc_native
             // game): layer 8 is drawn apart and laid over the picture sharp
             // (alpha 0x11862c4) and blurred (0x11862c0, 0x11862a0 rounds), in the
             // tint 0x11862b0..b8 (0x80 = 1). SOTC_NATIVE_NOGLOW=1 draws it plainly.
+            if (g_frame % 600u == 0u && (g_skinSecond240[0] || g_skinSecond240[1])) // v240
+                std::fprintf(stderr, "[skin2nd240] frame %llu second-texture passes of skinned models: GPU-posed %llu CPU-posed %llu\n",
+                             (unsigned long long)g_frame, (unsigned long long)g_skinSecond240[0], (unsigned long long)g_skinSecond240[1]);
             native_renderer::GlowComposite gc;
             gc.enabled = native_renderer::tuning().glow && word(0x1186290u) != 0u && g_modelDraws != 0u;
             gc.order = 8;
@@ -6411,6 +6484,7 @@ namespace sotc_native
             g_frame = frame;
             sotc_texpack::frame(); // v167: the texture pack's finished loads, its switch
             sotc_cheats::frame(rdram); // v170: the cheats turned on (guest data writes, as PCSX2 at vsync)
+            sotc_hard::frame(rdram);   // v192: Extras > hard mode
             native_renderer::threads::setBoost4(celosia::live::settings().boost4.load(std::memory_order_relaxed)); // v170 (no-op unchanged)
             newDrawOrder();
             {
@@ -6564,7 +6638,7 @@ namespace sotc_native
         };
         run(header, 0x40u);
         run(header + word(header + 0x14u), pixelBytes);
-        run(header + word(header + 0x18u), psm == 0x14u ? 64u : 1024u);
+        run(clutOf(header), psm == 0x14u ? 64u : 1024u);
         return h;
     }
 
@@ -7464,6 +7538,23 @@ namespace sotc_native
                     std::memcpy(job.grid.data() + i, &w, 4);
                 }
         }
+        {
+            // v203: first person, Wander's own cloth (hair, cape) not drawn (decomp_firstperson197.cpp)
+            float centre[3] = {0.0f, 0.0f, 0.0f};
+            for (uint32_t r = 0; r < job.rows; ++r)
+                for (uint32_t c = 0; c < job.columns; ++c)
+                {
+                    float p[3];
+                    std::memcpy(p, job.grid.data() + 0xB0u + r * (job.columns * 0x40u + 0x10u) + c * 0x40u, 12);
+                    for (int i = 0; i < 3; ++i)
+                        centre[i] += p[i];
+                }
+            const float n = static_cast<float>(job.rows * job.columns);
+            for (float &v : centre)
+                v /= n;
+            if (fp197::clothHidden(centre, object))
+                return;
+        }
         if (!hookjobs::g_on)
         {
             meshDispDraw(job);
@@ -7677,7 +7768,10 @@ namespace sotc_native
             if (skinnedShadow)
             {
                 static VuPalette now;
-                if (!readChainPalette(chain, now))
+                fp197::noHeadCut(true); // v198: the shadow keeps Wander's head
+                const bool read = readChainPalette(chain, now);
+                fp197::noHeadCut(false);
+                if (!read)
                     return;
                 job.paletteLo = now.lo;
                 job.paletteHi = now.hi;
@@ -8526,6 +8620,47 @@ namespace sotc_native
 
     // ptclVtxHook's job: the particles at `a` (12 words each) with the
     // environment, blend, texture and layer taken so far.
+    // v210 (report: leaf particles drawn through Wander, Agro and the ground; v208/v209 capture: a leaf over a hill
+    // in front of it, every particle at layer 18): the particles took the camera of the context current when they
+    // were drawn, the world's view but not its depth range: their depth did not compare with the world's. When the
+    // context's x, y and w rows are the world's (the last model drawn this frame or the one before), the world's
+    // camera is used whole (the same picture, the world's depth). "[ptcl210]" logs the first differing depth rows.
+    float g_worldCamera210[16] = {};
+    uint64_t g_worldCameraFrame210 = ~0ull;
+    void worldDepth210(float *camera)
+    {
+        if (g_worldCameraFrame210 == ~0ull || g_frame - g_worldCameraFrame210 > 1u)
+            return;
+        const float *w = g_worldCamera210;
+        float scale = 0.0f, diff = 0.0f, zdiff = 0.0f;
+        for (int c = 0; c < 4; ++c)
+        {
+            for (int r : {0, 1, 3})
+            {
+                scale = std::max(scale, std::fabs(w[c * 4 + r]));
+                diff = std::max(diff, std::fabs(w[c * 4 + r] - camera[c * 4 + r]));
+            }
+            zdiff = std::max(zdiff, std::fabs(w[c * 4 + 2] - camera[c * 4 + 2]));
+        }
+        static int toldView = 0, toldSame = 0;
+        if (!(scale > 0.0f) || diff > scale * 1e-4f)
+        {
+            if (toldView < 4 && scale > 0.0f)
+                ++toldView, std::fprintf(stderr, "[ptcl210] particle view differs from the world's (%g of %g): kept\n", diff, scale);
+            return;
+        }
+        if (zdiff == 0.0f && toldSame < 2)
+            ++toldSame, std::fprintf(stderr, "[ptcl210] particle camera is the world's (depth alike)\n");
+        static int told = 0;
+        if (zdiff > 0.0f && told < 6)
+        {
+            ++told;
+            std::fprintf(stderr, "[ptcl210] particle depth row %g %g %g %g -> world %g %g %g %g\n", camera[2], camera[6], camera[10], camera[14], w[2], w[6], w[10],
+                         w[14]);
+        }
+        std::memcpy(camera, w, 16 * sizeof(float));
+    }
+
     void ptclVtxTake(const uint32_t a, const uint32_t count, const uint32_t header, const uint32_t layer)
     {
         HookTimer hookTimer;
@@ -8559,6 +8694,7 @@ namespace sotc_native
         job.blend = g_ptclBlend;
         for (int i = 0; i < 16; ++i)
             job.camera[i] = real(g_cameraContext + 0x5A0u + i * 4u);
+        worldDepth210(job.camera);
         const uint32_t consts = word(0x118BFF4u) & 0x0FFFFFFFu;
         for (int i = 0; i < 3; ++i)
             job.eye[i] = consts ? real(consts + 0x100u + i * 4u) : 0.0f;
@@ -8887,6 +9023,24 @@ namespace sotc_native
         state.blend = g_ptclBlend == 1u ? native_renderer::Blend::Additive : (g_ptclBlend == 2u ? native_renderer::Blend::Subtract : native_renderer::Blend::Normal);
         state.order = layer;
         state.fogged = false;
+        {
+            // v208 diagnosis (report: leaf particles drawn through Wander and Agro): each new particle (type, blend,
+            // layer, texture header) logged once, to compare with the characters' layers ([layers208] skinned)
+            static std::mutex lock;
+            static uint64_t seen[96];
+            static uint32_t count = 0;
+            const uint64_t key = (uint64_t(e.type) << 56) | (uint64_t(g_ptclBlend & 0xFFu) << 48) | (uint64_t(layer & 0xFFFFu) << 32) | header;
+            std::lock_guard<std::mutex> lk(lock);
+            bool known = false;
+            for (uint32_t i = 0; i < count && !known; ++i)
+                known = seen[i] == key;
+            if (!known && count < 96u)
+            {
+                seen[count++] = key;
+                std::fprintf(stderr, "[layers208] particles type %u blend %u layer %u header %08x (%u particles) frame %llu\n", e.type, g_ptclBlend, layer, header, count,
+                             (unsigned long long)g_frame);
+            }
+        }
         // Round 65e: the particles' TEST is ATST NEVER, AFAIL FB_ONLY (logged on
         // the GS: no pixel passes, every one written to the frame only): they
         // never write Z. Written natively, the clouds of mist over the bridge
@@ -9970,6 +10124,32 @@ namespace sotc_native
     // straight into the gsReg packet, never through gsReg (the 2D hooks do
     // not see it; the native renderer makes those effects itself). Nothing
     // else is changed: left out with the PS2 lists.
+    // v241: texScaleClut (see clutOf): run as the game has it, then its texture's header noted.
+    constexpr uint32_t kTexScaleClut = 0x010AAA20u;
+    PS2Runtime::RecompiledFunction g_texScaleClut = nullptr;
+    void texScaleClutHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t texture = GPR_U32(ctx, 4);
+        g_texScaleClut(rdram, ctx, runtime);
+        if (!texture || texture >= 0x2000000u)
+            return;
+        const uint32_t header = word(texture + 0x20u);
+        if (!header || header >= 0x2000000u)
+            return;
+        g_scaledSerial.fetch_add(1u, std::memory_order_relaxed);
+        if (scaledClutHeader(header))
+            return;
+        const uint32_t n = g_scaledCount.load(std::memory_order_relaxed);
+        if (n < kScaledClutMax)
+        {
+            g_scaledHeaders[n].store(header, std::memory_order_relaxed);
+            g_scaledCount.store(n + 1u, std::memory_order_release);
+            if (n < 32u)
+                std::fprintf(stderr, "[clut241] scaled palette #%u: header %08x psm %02x working %08x own %08x\n", n, header, word(header + 0x1Cu) & 0x3Fu,
+                             word(word(header + 0xCu) + 0x40u), header + word(header + 0x18u));
+        }
+    }
+
     constexpr uint32_t kSpriteTexFast = 0x001C5548u;
     PS2Runtime::RecompiledFunction g_spriteTexFast = nullptr;
 
@@ -11096,6 +11276,8 @@ namespace sotc_native
         else
             for (int i = 0; i < 16; ++i)
                 camera[i] = real(g_cameraContext + 0x5A0u + i * 4u);
+        std::memcpy(g_worldCamera210, camera, sizeof(camera)); // v210: the particles' depth (ptclVtxTake)
+        g_worldCameraFrame210 = g_frame;
         for (int c = 0; c < 4; ++c)
             for (int r = 0; r < 4; ++r)
             {
@@ -11919,6 +12101,7 @@ namespace sotc_native
             const float *transform = clip;
             bool posed = false;                         // skinned: camera space
             uint32_t skinPalette = 0, skinPaletteCount = 0; // posed by the GPU: its palette
+            bool cpuPosed = false; // v240: posed on the CPU into the frame's vertex buffer
             if (skinnedPacket)
             {
                 SOTC_PROF_SCOPE(kHookSkin);
@@ -11958,6 +12141,7 @@ namespace sotc_native
                         if (!written.vertices) // v171g: nothing left to draw (every triangle collapsed): not sent
                             return;
                         native_renderer::commitFrameMesh(mesh, written.vertices, written.indices);
+                        cpuPosed = true; // v240
                         if (g_skinAtKick)
                             g_skinDrawList.push_back({skinRecord(), &packet, mesh, 0u, 0u, 0u});
                     }
@@ -12038,7 +12222,30 @@ namespace sotc_native
             state.blend = full ? full->blend : surfaceBlend(s);
             state.clamp = full ? full->clamp : surfaceClamp(s);
             state.order = layer; // surfaceLayer above (pure)
+            if (skinPaletteCount != 0u)
+            {
+                // v208 diagnosis: each new (layer, blend) of a skinned draw (the characters) logged once
+                static uint32_t seen[32];
+                static uint32_t count = 0;
+                const uint32_t key = (layer << 8) | static_cast<uint32_t>(state.blend);
+                bool known = false;
+                for (uint32_t i = 0; i < count && !known; ++i)
+                    known = seen[i] == key;
+                if (!known && count < 32u)
+                {
+                    seen[count++] = key;
+                    std::fprintf(stderr, "[layers208] skinned layer %u blend %u header %08x frame %llu\n", layer, key & 0xFFu, header, (unsigned long long)g_frame);
+                }
+            }
             state.opacity = opacity;
+            {
+                // v211 (Graphics > light shafts): the world's additive models (the sun's shafts through the trees and
+                // the clouds, the glows on the shrines; not the characters, not the particles' layer) brighter.
+                static const float shaft[3] = {1.0f, 1.5f, 2.0f};
+                const int level = std::clamp(celosia::live::settings().lightShafts.load(std::memory_order_relaxed), 0, 2);
+                if (level > 0 && state.blend == native_renderer::Blend::Additive && skinPaletteCount == 0u && layer >= 2u && layer < 18u)
+                    state.opacity = std::min(opacity * shaft[level], 4.0f);
+            }
             // The models' TEST (both contexts; PS2X_TEST_LOG on the route: 0x5140b
             // for ~95% of the batches): ATE, GEQUAL, AREF 0x40, AFAIL FB_ONLY.
             state.alphaTest = 0x140Bu;
@@ -12147,6 +12354,24 @@ namespace sotc_native
                 const uint32_t tagHi = word(s + 0xD4u);
                 state.backgroundFge = ((tagHi >> 14) & 1u) != 0u && ((tagHi >> 20) & 1u) != 0u;
             }
+            {
+                // v211 diagnosis (leaves drawn over the ground, Wander and Agro: their camera is the world's, v210): each
+                // new (layer, blend, background, FGE, skinned) of the models, with the frame, once (at most 48)
+                static uint32_t seen[48];
+                static uint32_t count = 0;
+                const uint32_t key = (state.order << 8) | (static_cast<uint32_t>(state.blend) << 4) | (state.background ? 8u : 0u) |
+                                     (state.backgroundFge ? 4u : 0u) | (skinPaletteCount ? 2u : 0u);
+                bool known = false;
+                for (uint32_t i = 0; i < count && !known; ++i)
+                    known = seen[i] == key;
+                if (!known && count < 48u)
+                {
+                    seen[count++] = key;
+                    std::fprintf(stderr, "[layers211] model layer %u blend %u background %u fge %u skinned %u header %08x frame %llu\n", state.order,
+                                 static_cast<uint32_t>(state.blend), state.background ? 1u : 0u, state.backgroundFge ? 1u : 0u, skinPaletteCount ? 1u : 0u, header,
+                                 (unsigned long long)g_frame);
+                }
+            }
             if ((state.background || state.order == 18u) && ps2_stats::bloomLogNow()) // SOTC_BLOOM_LOG: the layer-1 (and 18) models of the frame
             {
                 std::string regs;
@@ -12217,7 +12442,13 @@ namespace sotc_native
             // being 0x20; the splash rings drawn after on the surface stay visible.
             if (((full ? static_cast<uint32_t>(full->flags) : word(s + 0x18u)) & 0x2200u) == 0x2200u)
                 state.noDepthWrite = true;
-            const bool twoTextures = (full ? full->texMode : word(s + 0x1Cu)) == 2u && !posed && !state.debugColour;
+            // v239 (the colossi's grey eyes: their surfaces' second pass, ALPHA_2 0x48, the v238 log): the second texture of
+            // a skinned packet posed by the GPU too (its bind pose with the second coordinates under id ^ bit 61, the same
+            // palette). The CPU-posed ones still go without it. CELOSIA_DIAG_NO_SKIN2ND239=1 (SOTC_NO_SKIN2ND) leaves it out.
+            // v241 (the user: it changed nothing on the eyes): off unless CELOSIA_DIAG_SKIN2ND241=1 (SOTC_SKIN2ND).
+            static const bool noSkinSecond = std::getenv("SOTC_SKIN2ND") == nullptr;
+            const bool skinSecond = posed && (skinPalette != 0u || cpuPosed) && skinnedPacket && !noSkinSecond; // v240: CPU-posed too
+            const bool twoTextures = (full ? full->texMode : word(s + 0x1Cu)) == 2u && (!posed || skinSecond) && !state.debugColour;
             // SOTC_LOG_HEADER=<hex> (debugging, round 38): that model's surfaces as drawn.
             static const uint32_t logHeader = std::getenv("SOTC_LOG_HEADER") ? static_cast<uint32_t>(std::strtoul(std::getenv("SOTC_LOG_HEADER"), nullptr, 16)) : 0u;
             if (logHeader && header == logHeader && g_frame % 30u == 0u)
@@ -12279,7 +12510,34 @@ namespace sotc_native
                 }
                 second.writeDepth = false;
                 second.overlay = true;
-                native_renderer::draw(id ^ (1ull << 61), transform, second);
+                uint64_t secondMesh = id ^ (1ull << 61);
+                bool secondReady = true;
+                if (skinSecond && skinPalette != 0u)
+                {
+                    if (!native_renderer::hasMesh(secondMesh))
+                        uploadSkinned(secondMesh, *skinnedPacket, true); // v239
+                    ++g_skinSecond240[0];
+                }
+                else if (skinSecond)
+                {
+                    // v240: posed again on the CPU with the second coordinates, its own frame mesh
+                    secondReady = false;
+                    secondMesh = (1ull << 63) | g_skinnedDraws++;
+                    if (native_renderer::Vertex *out2 = native_renderer::frameMesh(std::max<uint32_t>(skinnedPacket->maxVertices, static_cast<uint32_t>(skinnedPacket->bind.size()))))
+                    {
+                        const PosedMesh written2 = poseSkinned(*skinnedPacket, palette.data(), out2, true);
+                        if (written2.vertices)
+                        {
+                            native_renderer::commitFrameMesh(secondMesh, written2.vertices, written2.indices);
+                            secondReady = true;
+                            ++g_skinSecond240[1];
+                        }
+                        else
+                            native_renderer::cancelFrameMesh();
+                    }
+                }
+                if (secondReady)
+                    native_renderer::draw(secondMesh, transform, second);
                 ++g_frameDraws;
             }
             // Reflecting surfaces (flags 0x2200, modelDisp): their pass packet
@@ -12717,6 +12975,11 @@ void installSotcNative(PS2Runtime &runtime)
             g_glEnd = runtime.lookupFunction(kGlEnd);
             runtime.registerFunction(kGlEnd, glEndHook);
         }
+    }
+    if (runtime.hasFunction(kTexScaleClut) && !std::getenv("SOTC_NO_SCALED_CLUT"))
+    {
+        g_texScaleClut = runtime.lookupFunction(kTexScaleClut);
+        runtime.registerFunction(kTexScaleClut, texScaleClutHook);
     }
     if (runtime.hasFunction(kSpriteTexFast))
     {

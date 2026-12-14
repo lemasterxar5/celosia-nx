@@ -12,6 +12,8 @@ Extract the entire ZIP to a normal writable directory. Open PowerShell in the ex
 
 The script uses the devkitPro SDK already installed at `C:/devkitPro`. It prefers this PC's verified Windows CMake/Ninja paths in `local-tools.json`, falling back to `PATH` when those files are absent. An invalid `DEVKITPRO` environment path is ignored in favor of the saved Windows SDK path. It configures and compiles the complete native game AOT archive, builds the Switch runtime, compiles the five deko3d shaders and packages the NRO. It does not change clock settings or deploy to the Switch.
 
+The FSR 1 upscaling filter needs the patched `uam` shader compiler from [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) (its `PATCHES.md`), built and placed at `../tools-ext/uam-renut/uam.exe` next to this folder. Without it the build uses devkitPro's `uam` and leaves FSR 1 out.
+
 Output: **`build/package/celosia_switch_game.nro`**.
 
 The full first build is substantial; two compiler jobs are used by default. Use `./BUILD-NRO.ps1 -Jobs 1` for lower memory usage. Later builds reuse CMake/Ninja output. Do not move an existing `build` directory between extracted locations; start from a fresh extraction when relocating.

@@ -8,8 +8,10 @@
 #include <array>
 #include <cstdint>
 namespace native_renderer::detail::deko {
-enum class GpuSegment : uint8_t {Prepass,Backdrop,Opaque,Generic,Failure,Shadow,Screen,Count};
-inline constexpr const char *gpuSegmentNames="prepass,backdrop,opaque,generic,failure,shadow,screen";
+// v213 (effects optimisation): the screen work split by effect (bloom, lighting, mirrors, screen copies, glow,
+// blurs / depth of field, SMAA, MSAA resolves, the final post pass).
+enum class GpuSegment : uint8_t {Prepass,Backdrop,Opaque,Generic,Failure,Shadow,Screen,Bloom,Light,Mirror,Copy,Glow,Blur,Smaa,Resolve,Post,LightAO,LightBlur,LightApply,Count}; // v214: the lighting's passes 30 / 32 / 31 (light = resolve + depth copy)
+inline constexpr const char *gpuSegmentNames="prepass,backdrop,opaque,generic,failure,shadow,screen,bloom,light,mirror,copy,glow,blur,smaa,resolve,post,lightao,lightblur,lightapply";
 constexpr unsigned GpuSegmentCount=unsigned(GpuSegment::Count);
 constexpr unsigned MaxGpuSegments=2048; // reports per sampled frame (16 bytes each)
 

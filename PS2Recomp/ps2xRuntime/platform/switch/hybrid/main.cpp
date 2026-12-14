@@ -341,6 +341,9 @@ int main()
             // v170a: CELOSIA_DIAG_NO_FZ170=1 leaves FPCR.FZ off (0x100); CELOSIA_DIAG_COLL_FASTCHECK=1 compares the
             // collision's fast chains with the exact ones (SOTC_COLLISION_FASTCHECK).
             if(diagOn("CELOSIA_DIAG_COLL_FASTCHECK"))setenv("SOTC_COLLISION_FASTCHECK","1",1);
+            if(diagOn("CELOSIA_DIAG_ADDREGS238"))setenv("SOTC_LOG_ADD_SURFACES","1",1); // v238: the additive surfaces' GS registers
+            if(diagOn("CELOSIA_DIAG_NO_SCALEDCLUT241"))setenv("SOTC_NO_SCALED_CLUT","1",1); // v241: texScaleClut's palettes (the eyes) not used
+            if(diagOn("CELOSIA_DIAG_SKIN2ND241"))setenv("SOTC_SKIN2ND","1",1); // v241: skinned models with their second texture (off by default)
             // v170a: the VU0 / FPU macros against their reference forms at start, in the game thread's float
             // environment (FZ on): proof that the Vita's clamp (ps2VuOperand) is exact here (PS2X_MACRO_SELFTEST, N M).
             if(diagOn("CELOSIA_DIAG_MACRO_SELFTEST"))setenv("PS2X_MACRO_SELFTEST","20",1);

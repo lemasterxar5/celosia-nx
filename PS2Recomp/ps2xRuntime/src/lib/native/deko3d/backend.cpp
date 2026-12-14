@@ -1,4 +1,8 @@
+#include <string>
 #include "backend.hpp"
+#include "../../../../platform/switch/hybrid/live_settings.hpp" // v212: mirror mode
+#include "smaa/AreaTex.h"   // v194: SMAA's lookup textures (MIT, smaa/LICENSE.txt)
+#include "smaa/SearchTex.h"
 #include "render_progress.hpp"
 #include "opaque_policy.hpp"
 #include "pipeline.hpp"
@@ -96,6 +100,16 @@ DekoBackend::DekoBackend() {
     if(const char *off=std::getenv("CELOSIA_DIAG_NO_LEAN"))leanEnabled=std::atoi(off)==0;
     if(const char *mask=std::getenv("CELOSIA_DIAG_LEAN_MASK"))leanVariants=uint32_t(std::strtoul(mask,nullptr,16));
     if(const char *off=std::getenv("CELOSIA_DIAG_NO_PREPASS"))prepassEnabled=std::atoi(off)==0;
+    // v229: CELOSIA_DIAG_NO_PARALLEL229=1: one recording thread (v228); CELOSIA_DIAG_PREPASS_MAX229=<draws>: the depth
+    // pre-pass only up to that many draws (default 2500; 0: always, as v228)
+    if(const char *off=std::getenv("CELOSIA_DIAG_NO_PARALLEL229"))parallelEnabled=parallelEnabled && std::atoi(off)==0;
+    if(const char *max=std::getenv("CELOSIA_DIAG_PREPASS_MAX229"))prepassMaxDraws=std::strtoull(max,nullptr,10);
+    { // v232: each change can be turned off alone (=1)
+        auto off=[](const char *name){const char *v=std::getenv(name);return v && std::atoi(v)!=0;};
+        balance232=!off("CELOSIA_DIAG_NO_BALANCE232");fastDraw232=!off("CELOSIA_DIAG_NO_FASTDRAW232");
+        eyes234=off("CELOSIA_DIAG_EYES234");noSigilHalf234=off("CELOSIA_DIAG_NO_SIGILHALF234");eyes235=off("CELOSIA_DIAG_EYES235");tint237=off("CELOSIA_DIAG_TINT237");glowNoDepth241=off("CELOSIA_DIAG_GLOWNODEPTH241");
+        std::fprintf(stderr,"[v241] balance %d fastdraw %d parallel %d prepassmax %zu eyes %d nosigilhalf %d eyes235 %d tint237 %d glownodepth %d\n",int(balance232),int(fastDraw232),int(parallelEnabled),prepassMaxDraws,int(eyes234),int(noSigilHalf234),int(eyes235),int(tint237),int(glowNoDepth241));
+    }
     if(const char *black=std::getenv("CELOSIA_DIAG_SKY_CLEAR_BLACK"))backgroundClearFog=std::atoi(black)==0;
     if(const char *strict=std::getenv("CELOSIA_DIAG_FAILURE_STRICT"))strictFailureDepth=std::atoi(strict)!=0;
     if(const char *cycle=std::getenv("CELOSIA_DIAG_GPU_CYCLE"))
@@ -142,6 +156,11 @@ DekoBackend::DekoBackend() {
     try{postFxShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_postfx.frag.dksh",DkStage_Fragment,allocationBudget);
         postPlainShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_postplain.frag.dksh",DkStage_Fragment,allocationBudget);}
     catch(const std::exception &e){postFxShader.reset();postPlainShader.reset();std::fprintf(stderr,"[deko3d] post variants: %s\n",e.what());}
+    try{postFsrShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_postfsr.frag.dksh",DkStage_Fragment,allocationBudget); // v226
+        fsrEasuShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_fsr_easu.frag.dksh",DkStage_Fragment,allocationBudget);} // v228
+    catch(const std::exception &e){postFsrShader.reset();fsrEasuShader.reset();std::fprintf(stderr,"[deko3d] FSR 1 shaders: %s\n",e.what());}
+    try{crtShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_crt.frag.dksh",DkStage_Fragment,allocationBudget);} // v195
+    catch(const std::exception &e){crtShader.reset();std::fprintf(stderr,"[deko3d] crt shader: %s\n",e.what());}
     if(const char *off=std::getenv("CELOSIA_DIAG_NO_SOLID_RESOLVE"))solidResolve=std::atoi(off)==0;
     if(const char *on=std::getenv("CELOSIA_DIAG_COMPUTE_POST"))computePost=std::atoi(on)!=0; // v162: off by default
     if(const char *off=std::getenv("CELOSIA_DIAG_COPY_IMAGE"))blitCopies=std::atoi(off)==0; // v161: back to dkCmdBufCopyImage
@@ -153,6 +172,33 @@ DekoBackend::DekoBackend() {
     catch(const std::exception &e){bloomChainShader.reset();bloomCompShader.reset();std::fprintf(stderr,"[deko3d] bloom shaders: %s\n",e.what());}
     try{effectsShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_effects.frag.dksh",DkStage_Fragment,allocationBudget);} // v177
     catch(const std::exception &e){effectsShader.reset();std::fprintf(stderr,"[deko3d] effects shader: %s\n",e.what());}
+    try{ // v194: SMAA's three passes (without them the option does nothing)
+        for(int p=0;p<3;++p){
+            char path[64];std::snprintf(path,sizeof(path),"romfs:/shaders/celosia_smaa%d.frag.dksh",p);
+            smaaShader[p]=std::make_unique<Shader>(device,path,DkStage_Fragment,allocationBudget);
+        }
+        smaaEdgesSlot=imageDescriptors->slots.acquire();smaaWeightsSlot=imageDescriptors->slots.acquire();smaaOutSlot=imageDescriptors->slots.acquire();
+        if(smaaEdgesSlot==DescriptorSlots::None || smaaWeightsSlot==DescriptorSlots::None || smaaOutSlot==DescriptorSlots::None)
+            throw std::runtime_error("no descriptor slots");
+    }catch(const std::exception &e){for(auto &s:smaaShader)s.reset();std::fprintf(stderr,"[deko3d] smaa shaders: %s\n",e.what());}
+    try{ // v191: the RTX-like lighting (without its shaders the option does nothing)
+        lightShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_light.frag.dksh",DkStage_Fragment,allocationBudget);
+        lightMsShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_light_ms.frag.dksh",DkStage_Fragment,allocationBudget);
+        // v216: the per-pass builds (optional: without one, the pass takes the shader above)
+        static const char *const lightPassNames[8]={"30","31","32","33","34","33ms","30f","30g"}; // v220: 30f; v221: 30g
+        // v226: OFF by default (the user's captures: since v216 the per-pass builds left 4 x 8 blocks and a darker mist
+        // in the lighting; the one shader, as up to v215, is clean). CELOSIA_DIAG_LIGHT_PASSES226=<mask> loads the
+        // passes in the mask (bit i = lightPassNames[i]) to find the faulty one.
+        const char *passMask=std::getenv("CELOSIA_DIAG_LIGHT_PASSES226");
+        const unsigned mask=passMask?unsigned(std::strtoul(passMask,nullptr,0)):0u;
+        if(mask)std::fprintf(stderr,"[light226] per-pass shaders mask 0x%x\n",mask);
+        if(!std::getenv("CELOSIA_DIAG_NO_LIGHT_PASSES216"))
+            for(int i=0;i<8;++i){
+                if(!(mask&(1u<<i)))continue;
+                try{lightPassShaders[i]=std::make_unique<Shader>(device,(std::string("romfs:/shaders/celosia_light_m")+lightPassNames[i]+".frag.dksh").c_str(),DkStage_Fragment,allocationBudget);}
+                catch(const std::exception &e){lightPassShaders[i].reset();std::fprintf(stderr,"[light216] pass %s: %s\n",lightPassNames[i],e.what());}
+            }
+    }catch(const std::exception &e){lightShader.reset();lightMsShader.reset();std::fprintf(stderr,"[deko3d] lighting shaders: %s\n",e.what());}
     try{shadowSoftShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_shadowsoft.frag.dksh",DkStage_Fragment,allocationBudget);}
     catch(const std::exception &e){std::fprintf(stderr,"[deko3d] soft shadow shader: %s\n",e.what());}
     try{oneFragmentShader=std::make_unique<Shader>(device,"romfs:/shaders/celosia_one.frag.dksh",DkStage_Fragment,allocationBudget);}
@@ -191,6 +237,8 @@ DekoBackend::DekoBackend() {
         maskFormatNow=maskFormat;
         sceneSlot=imageDescriptors->slots.acquire();
         if(sceneSlot==DescriptorSlots::None)throw std::runtime_error("deko3d: no descriptor slot for the scene image");
+        depthReadSlot=imageDescriptors->slots.acquire(); // v191 (None: no lighting)
+        describeDepth();
         postOutSlot=imageDescriptors->slots.acquire(); // v160 (None: the fragment post only)
         postOutTexSlot=imageDescriptors->slots.acquire(); // v161: the same image sampled
         for(auto &s:fgInSlot)s=imageDescriptors->slots.acquire(); // v168: the compute post straight into LSFG's input
@@ -219,15 +267,16 @@ DekoBackend::DekoBackend() {
             describe(shadowSmall[i],shadowSmallSlot[i]);
         }
     }
-    // Descriptors 4..7 (nearest mip filter) are bound only by CELOSIA_DIAG_GPU_CYCLE mode 3.
     // v149: five sets of the eight, one per anisotropy level (1, 2, 4, 8, 16: the menu's choice binds its set).
-    samplers = std::make_shared<Buffer>(device, 40 * sizeof(DkSamplerDescriptor), allocationBudget,bufferPool);
-    for (uint32_t index = 0; index < 40; ++index) {
+    // v223: in each set 4..7 = the same wraps without anisotropy (CELOSIA_DIAG_FOLIAGE_ANISO1_223: alpha-tested
+    // draws); the nearest-mip descriptors of CELOSIA_DIAG_GPU_CYCLE mode 3 moved to 40..43.
+    samplers = std::make_shared<Buffer>(device, 44 * sizeof(DkSamplerDescriptor), allocationBudget,bufferPool);
+    for (uint32_t index = 0; index < 44; ++index) {
         const uint32_t mode = index & 7;
         DkSampler sampler; dkSamplerDefaults(&sampler);
-        sampler.maxAnisotropy = float(1u << (index >> 3));
+        sampler.maxAnisotropy = index >= 40 || (mode & 4) ? 1.0f : float(1u << (index >> 3));
         sampler.minFilter = sampler.magFilter = DkFilter_Linear;
-        sampler.mipFilter = mode & 4 ? DkMipFilter_Nearest : DkMipFilter_Linear;
+        sampler.mipFilter = index >= 40 ? DkMipFilter_Nearest : DkMipFilter_Linear;
         sampler.wrapMode[0] = mode & 1 ? DkWrapMode_ClampToEdge : DkWrapMode_Repeat;
         sampler.wrapMode[1] = mode & 2 ? DkWrapMode_ClampToEdge : DkWrapMode_Repeat;
         auto *desc = static_cast<DkSamplerDescriptor *>(samplers->cpu());
@@ -236,13 +285,36 @@ DekoBackend::DekoBackend() {
     DkCmdBufMaker cmdMaker;
     dkCmdBufMakerDefaults(&cmdMaker, device);
     cmdMaker.userData = this; cmdMaker.cbAddMem = addCommandMemory;
-    commands.reset(dkCmdBufCreate(&cmdMaker));
-    if (!commands.value) throw std::runtime_error("deko3d: command buffer creation failed");
+    mainCommands.reset(dkCmdBufCreate(&cmdMaker));
+    if (!mainCommands.value) throw std::runtime_error("deko3d: command buffer creation failed");
+    commands = mainCommands.value; // v229: the constructing thread (the render thread) records into it
+    {   // v229: the helper's command buffer (its memory: helperBlocks, given before each run)
+        DkCmdBufMaker helperMaker;dkCmdBufMakerDefaults(&helperMaker, device);
+        helperMaker.userData = this; helperMaker.cbAddMem = addHelperMemory;
+        helperCommands.reset(dkCmdBufCreate(&helperMaker));
+        if (!helperCommands.value) parallelEnabled = false;
+    }
     // An untextured shader variant may still speculatively sample: always bind a
     // valid image descriptor, never depend on branch execution for GPU safety.
     const uint8_t white[]{255, 255, 255, 128};
     uploadTexture(1, 1, 1, white, 1);
     dummyTexture = textures.at(1); textures.erase(1);
+    if(smaaShader[2]){
+        // v194: SMAA's area (RG8) and search (R8) textures as RGBA8 (the shaders read .rg / .r), ids 2 and 3 taken out
+        // of the game's texture map at once as the dummy is.
+        std::vector<uint8_t> rgba(size_t(AREATEX_WIDTH)*AREATEX_HEIGHT*4);
+        for(size_t i=0;i<size_t(AREATEX_WIDTH)*AREATEX_HEIGHT;++i){
+            rgba[4*i]=areaTexBytes[2*i];rgba[4*i+1]=areaTexBytes[2*i+1];rgba[4*i+2]=0;rgba[4*i+3]=255;
+        }
+        uploadTexture(2,AREATEX_WIDTH,AREATEX_HEIGHT,rgba.data(),1);smaaArea=textures.at(2);textures.erase(2);
+        rgba.assign(size_t(SEARCHTEX_WIDTH)*SEARCHTEX_HEIGHT*4,0);
+        for(size_t i=0;i<size_t(SEARCHTEX_WIDTH)*SEARCHTEX_HEIGHT;++i){rgba[4*i]=searchTexBytes[i];rgba[4*i+3]=255;}
+        uploadTexture(3,SEARCHTEX_WIDTH,SEARCHTEX_HEIGHT,rgba.data(),1);smaaSearch=textures.at(3);textures.erase(3);
+        if(smaaArea->slot==DescriptorSlots::None || smaaSearch->slot==DescriptorSlots::None){
+            for(auto &s:smaaShader)s.reset();
+            std::fprintf(stderr,"[deko3d] smaa lookup textures without a pool slot: off\n");
+        }
+    }
 }
 // v151: the swapchain and its images at width x height (the window's buffers resized to match).
 void DekoBackend::makeSwapchain(uint32_t width,uint32_t height){
@@ -270,8 +342,12 @@ DekoBackend::~DekoBackend() {
     if(presentQueue.value)dkQueueWaitIdle(presentQueue);
     presentCommands.reset();
     if (queue.value) dkQueueWaitIdle(queue);
+    if (helperStarted) { // v229
+        {std::lock_guard<std::mutex> lock(helperMutex);helperStop=true;}
+        helperWake.notify_all();threadWaitForExit(&helperThread);threadClose(&helperThread);helperStarted=false;
+    }
     // Commands and swapchain must be destroyed before their backing allocations.
-    commands.reset(); swapchain.reset();
+    helperCommands.reset(); mainCommands.reset(); commands = nullptr; swapchain.reset();
 }
 void DekoBackend::addCommandMemory(void *user, DkCmdBuf cmd, size_t minimum) {
     auto &self = *static_cast<DekoBackend *>(user);
@@ -286,6 +362,18 @@ void DekoBackend::addCommandMemory(void *user, DkCmdBuf cmd, size_t minimum) {
         // Never continue rendering with a missing command or throw through the C callback.
         std::abort();
     }
+}
+// v229: the helper's command memory runs out (its block is sized by the run's draws before it starts): its spare,
+// made with the block on the render thread (no allocation on the helper: the pools are the render thread's).
+void DekoBackend::addHelperMemory(void *user, DkCmdBuf cmd, size_t minimum) {
+    auto &self = *static_cast<DekoBackend *>(user);
+    const auto &spare = self.helperFrame ? self.helperSpare[std::size_t(self.helperFrame - self.frames.data())] : nullptr;
+    if (self.helperSpareUsed || !spare || spare->bytes < minimum) {
+        std::fprintf(stderr, "[deko3d] helper command memory exhausted\n");
+        std::abort();
+    }
+    self.helperSpareUsed = true;
+    dkCmdBufAddMemory(cmd, spare->handle(), spare->offset, spare->bytes);
 }
 void DekoBackend::startCommands(Frame &frame) {
     if (frame.pending && dkFenceWait(&frame.fence, -1) != DkResult_Success)
@@ -367,6 +455,7 @@ void DekoBackend::uploadMesh(uint64_t id, const Vertex *vertices, uint32_t count
         }
     }
     mesh->count = count; mesh->transient = transient;
+    if(eyes234)meanVertexColour234(*mesh,vertices,count); // v234 (diagnostics)
     if(mesh->maxAlpha<64 && count<=8192)mesh->cpuVertices=std::make_shared<const std::vector<Vertex>>(vertices,vertices+count);
     meshes[id] = std::move(mesh);
 }
@@ -426,6 +515,11 @@ void DekoBackend::uploadTexture(uint64_t id, uint32_t w, uint32_t h,
         texture->fullTexels=uint16_t(full*1000/texels);texture->clearTexels=uint16_t(clear*1000/texels);
     }
     texture->width=uint16_t(w);texture->height=uint16_t(h);texture->levels=uint16_t(levels);
+    if(eyes234){ // v234 (diagnostics)
+        uint64_t c[3]{},n=0;
+        for(size_t i=0;i<size_t(w)*h;++i)if(rgba[4*i+3]>8){c[0]+=rgba[4*i];c[1]+=rgba[4*i+1];c[2]+=rgba[4*i+2];++n;}
+        if(n)for(int k=0;k<3;++k)texture->diagRGB[k]=uint8_t(c[k]/n);
+    }
     if((levels==1 || alphaRegionSplit) && w>=4 && h>=4 && w<=256 && h<=256 && texture->clearTexels>=200 && !(w&(w-1)) && !(h&(h-1))){
         texture->alphaGrid.resize(size_t(w)*h);texture->gridW=uint16_t(w);texture->gridH=uint16_t(h);
         for(size_t i=0;i<size_t(w)*h;++i)texture->alphaGrid[i]=rgba[4*i+3];
@@ -519,8 +613,7 @@ void DekoBackend::beginFrame() {
     recording = true; held = false; draws.clear(); fog = {}; blurs.clear(); // v177
 }
 void DekoBackend::draw(uint64_t id, const float clip[16], const DrawState &state) {
-    const auto drawStart=armGetSystemTick();
-    struct DrawTimer{DekoBackend &b;uint64_t start;~DrawTimer(){b.frameDrawNs+=armTicksToNs(armGetSystemTick()-start);}} drawTimer{*this,drawStart};
+    // v242: no timers per draw (v123's draw time, v232's parts): measurement only.
     if (!recording || !clip) throw std::logic_error("deko3d: draw outside frame/null matrix");
     validateDraw(state, !fog.enabled);
     for (unsigned i = 0; i < 16; ++i)
@@ -528,23 +621,23 @@ void DekoBackend::draw(uint64_t id, const float clip[16], const DrawState &state
     if (draws.size() >= 16384) throw std::runtime_error("deko3d: excessive draw count");
     auto it = meshes.find(id);
     if (it == meshes.end()) throw std::invalid_argument("deko3d: unknown mesh");
-    std::shared_ptr<Texture> texture = dummyTexture;
+    const std::shared_ptr<Mesh> *meshRef=&it->second;
+    const std::shared_ptr<Texture> *textureRef=&dummyTexture;
     if (state.texture) {
         const auto found = textures.find(state.texture);
         if (found == textures.end()) throw std::invalid_argument("deko3d: unknown texture");
-        texture = found->second;
+        textureRef=&found->second;
     }
-    if(state.blend==Blend::Additive && !state.background && !state.screen && state.texture && loggedAdditiveTextures.size()<64 &&
-       std::find(loggedAdditiveTextures.begin(),loggedAdditiveTextures.end(),state.texture)==loggedAdditiveTextures.end()){
-        loggedAdditiveTextures.push_back(state.texture);
-        std::fprintf(stderr,"[additive-texture] id=%llx size=%ux%u levels=%u min_alpha=%u lodK=%.3f lodScale=%.3f maxLod=%.3f clamp=%u alpha_test=0x%04x vertices=%u order=%u\n",
-            static_cast<unsigned long long>(state.texture),unsigned(texture->width),unsigned(texture->height),unsigned(texture->levels),
-            unsigned(texture->minAlpha),state.lodK,state.lodScale,state.maxLod,unsigned(state.clamp),unsigned(state.alphaTest),
-            it->second->count,state.order);
-    }
-    if(state.screenCopy || state.refractionSample)texture=screenCopyTexture; // v176: the picture so far (makeScreenCopy)
-    else if(state.reflectionSample)texture=mirrorTexture; // v178: the mirror (drawMirror)
-    Draw draw{id, it->second, texture, {}, state};
+    if(state.screenCopy || state.refractionSample)textureRef=&screenCopyTexture; // v176: the picture so far (makeScreenCopy)
+    else if(state.reflectionSample)textureRef=&mirrorTexture; // v178: the mirror (drawMirror)
+    std::vector<Draw> &list=draws;
+    // v232 (CELOSIA_DIAG_NO_FASTDRAW232=1: off): the draw built in its place in the list (no 300-byte copy)
+    Draw *built;
+    if(fastDraw232){
+        built=&list.emplace_back();
+        built->meshId=id;built->mesh=*meshRef;built->texture=*textureRef;built->state=state;
+    }else built=&list.emplace_back(Draw{id, *meshRef, *textureRef, {}, state});
+    Draw &draw=*built;
     // v178: a screen copy carries no game texture (id 0): the shaders took it as untextured and drew the
     // vertex colour alone (the white shapes over the moving characters). As GL's textured 4: the copy's rgb x
     // the vertex colour, one level, no alpha test (GL returns before it); the id only marks it textured.
@@ -553,7 +646,11 @@ void DekoBackend::draw(uint64_t id, const float clip[16], const DrawState &state
         draw.state.alphaTest=0;draw.state.maxLod=0;draw.state.lodK=0;draw.state.lodScale=0;
     }
     if(mergeAlphaNoop && alphaTestWithoutEffect(draw.state)){draw.state.alphaTest=0;++mergedAlphaDraws;}
-    std::copy_n(clip, 16, draw.clip.begin()); draws.push_back(std::move(draw));
+    std::copy_n(clip, 16, draw.clip.begin());
+    // v212 (Extras > mirror mode): the 3D world drawn mirrored left to right (clip x negated: its row 0); the game's
+    // 2D (HUD, menus, text) as it is. No face culling in the scene, so the flipped winding draws the same.
+    if(celosia::live::settings().mirror.load(std::memory_order_relaxed) && !state.screen && !state.screenDepthTest)
+        for(int c=0;c<4;++c)draw.clip[c*4]=-draw.clip[c*4];
 }
 void DekoBackend::setFog(const Fog &value) {
     validateFog(value);

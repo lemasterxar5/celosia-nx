@@ -18,6 +18,7 @@
 #include <array>
 #include <unordered_map>
 #include <vector>
+#include <switch.h> // v229: the helper thread (libnx Thread)
 
 namespace native_renderer::detail::deko {
 constexpr uint32_t Width = 1280, Height = 720, Frames = 3;
@@ -45,6 +46,7 @@ struct Mesh {
     // v126: the largest vertex alpha, and per triangle (triangle lists only) the largest of its three
     // vertex alphas with their least value (kept when that least value is under 128).
     uint8_t maxAlpha = 255, triangleFloor = 255;
+    uint8_t diagVtx[4]{}; // v234 (CELOSIA_DIAG_EYES234): the mean vertex colour (0x80 = 1)
     std::vector<uint8_t> triangleAlpha;
     std::vector<uint8_t> triangleMin; // v128: per triangle the least of its three vertex alphas
     // v167: per triangle its uv rectangle (u0, u1, v0, v1) for the alpha-test split by texture region
@@ -86,6 +88,7 @@ struct Texture {
     uint16_t fullTexels = 0, clearTexels = 0; // v127 (diagnostics): permille of texels with alpha >= 128 / <= 2
     uint16_t width = 1, height = 1, levels = 1;
     bool replaced = false; // v167: a texture pack's (BC3, the hardware's mip choice)
+    uint8_t diagRGB[3]{}; // v234 (CELOSIA_DIAG_EYES234): level 0's mean colour over texels with alpha > 8
     // v134: the alpha of small one-level textures that are mostly clear, and by least passing texel
     // alpha the half-planes (u, v) bounding where a filtered sample can reach it (0 unknown, 1 none).
     std::vector<uint8_t> alphaGrid; uint16_t gridW = 0, gridH = 0;
@@ -179,11 +182,17 @@ class DekoBackend final : public Backend {
     // Additive world textures seen so far (logged once each: size, mips and LOD of the light effects).
     std::vector<uint64_t> loggedAdditiveTextures;
     uint64_t frameDrawNs=0; // v123: the render thread's time in draw() this frame
-    uint32_t mergedAlphaDraws=0,lastMergedAlphaDraws=0,lastMergedBgAlpha=0;bool mergeAlphaNoop=true,mergeBgAlpha=true; // CELOSIA_DIAG_NO_ALPHA_MERGE=1 reverts
+    uint32_t a2cDraws217[4][16]={},shownA2c217[4][16]={},a2cLeft217=0,shownA2cLeft217=0; // v217: soft-edge draws by alpha-test action x order
+    uint32_t lastNoAnisoDraws223=0,shownNoAniso223=0; // v223: draws sampled without anisotropy (diag)
+    uint32_t mergedAlphaDraws=0,lastMergedAlphaDraws=0,lastMergedBgAlpha=0,lastMergedAlpha213=0,shownMergedAlpha213=0;bool mergeAlphaNoop=true,mergeBgAlpha=true; // CELOSIA_DIAG_NO_ALPHA_MERGE=1 reverts
     std::unique_ptr<Shader> shadowVertexShader,shadowFragmentShader;
     std::shared_ptr<Buffer> uniforms, samplers, shadowTriangle;
     std::array<Frame, Frames> frames;
-    Unique<DkCmdBuf, dkCmdBufDestroy> commands;
+    // v229 (two-core recording): the render thread's command buffer and the helper's; `commands` is the calling
+    // thread's (the render thread: mainCommands; the helper: helperCommands). The recording caches below are per
+    // thread too (static thread_local: one backend), so the helper records a run of draws with its own state.
+    Unique<DkCmdBuf, dkCmdBufDestroy> mainCommands,helperCommands;
+    static inline thread_local DkCmdBuf commands=nullptr;
     std::unordered_map<uint64_t, std::shared_ptr<Mesh>> meshes;
     std::unordered_map<uint64_t, std::shared_ptr<Texture>> textures;
     std::shared_ptr<Texture> dummyTexture;
@@ -254,6 +263,19 @@ class DekoBackend final : public Backend {
     // the glow layer (on the scene's depth, the scene's samples), its resolve and its 256/128/64/64 steps,
     // made on first use (made again after a resize; a failed allocation leaves the effect as before).
     std::unique_ptr<Shader> effectsShader;
+    // v194 (the user's request): SMAA 1x (smaa.frag.glsl's three passes) on the resolved scene before the post pass:
+    // its shaders, the edges / weights / output images at the scene's size (made by resizeScene while the option is
+    // on: smaaOn), their slots, and the area / search lookup textures (smaa/AreaTex.h, SearchTex.h, uploaded once).
+    std::unique_ptr<Shader> smaaShader[3];
+    std::shared_ptr<Image> smaaEdges,smaaWeights,smaaOut;
+    // v214 (effects optimisation): SMAA's edges marked in a stencil (smaaStencil) by the edge pass, so the blending
+    // weight pass runs only where there is an edge (elsewhere its result is the cleared 0 anyway). quadStencil214 for
+    // bloomQuad: 1 write 1 where drawn, 2 draw only where it is 1.
+    std::shared_ptr<Image> smaaStencil;int quadStencil214=0;
+    struct BigDraw215{float area;uint32_t index;bool failure;};std::vector<BigDraw215> bigDraws215; // v215 diagnosis
+    uint32_t smaaEdgesSlot=DescriptorSlots::None,smaaWeightsSlot=DescriptorSlots::None,smaaOutSlot=DescriptorSlots::None;
+    std::shared_ptr<Texture> smaaArea,smaaSearch;
+    bool smaaOn=false,smaaRequested=false;uint32_t lastSmaaRuns=0;
     std::vector<ScreenBlur> blurs,frameBlurs;GlowComposite glow{};DepthOfField dof{};
     uint32_t colorReadSlot[Frames]{DescriptorSlots::None,DescriptorSlots::None,DescriptorSlots::None},colorReadGen[Frames]{},swapGeneration=1;
     std::shared_ptr<Image> fullCopy,glowMs,glowResolved,glowSmall[4];
@@ -266,6 +288,24 @@ class DekoBackend final : public Backend {
     std::shared_ptr<Image> mirror,mirrorDepth;uint32_t mirrorSlot=DescriptorSlots::None;std::shared_ptr<Texture> mirrorTexture;
     uint32_t screenCopyUse=0,lastMirrors=0,lastMirrorDraws=0;
     uint32_t lastBlurs=0,lastDofs=0,lastGlows=0,lastEffectDrops=0;
+    // v191 RTX-like lighting (light.frag.glsl): its shaders (plain / multisampled depth), the half-size results
+    // (A: mode 30, B: mode 32's blur), the depth's sampled descriptor (depthReadSlot, described with the depth).
+    std::unique_ptr<Shader> lightShader,lightMsShader;std::shared_ptr<Image> lightA,lightB;
+    uint32_t lightASlot=DescriptorSlots::None,lightBSlot=DescriptorSlots::None,depthReadSlot=DescriptorSlots::None;
+    bool lightFailed=false;uint32_t lastLights=0,lastLightDrops=0;
+    bool lightTargets=false;DkImageType msType=DkImageType_2D; // v191b: the MS targets made for the lighting (resizeScene)
+    void describeDepth();
+    bool ensureLightTargets();
+    bool ensureFsrTarget(); // v228
+    // v213 (effects optimisation): with MSAA the depth's sample 0 copied once per frame into a single-sample R32F
+    // target (lightDepth, mode 33: the same values the passes read before), which modes 30 / 32 / 31 then read through
+    // the plain shader instead of fetching the 4x multisampled, uncompressed depth at scattered places.
+    std::shared_ptr<Image> lightDepth;uint32_t lightDepthSlot=DescriptorSlots::None;bool lightDepthFailed=false;
+    std::unique_ptr<Shader> lightPassShaders[8]; // v216: light.frag per pass (30 31 32 33 34 33ms; v220: 30f; v221: 30g)
+    std::shared_ptr<Image> lightHalf;uint32_t lightHalfSlot=DescriptorSlots::None; // v215: the view depth at half size (mode 34)
+    std::shared_ptr<Image> lightColour;uint32_t lightColourSlot=DescriptorSlots::None; // v221: the picture's even texels (v222: mode 34's 2nd target)
+    void lightQuad(int mode,uint32_t source,const Material &material,bool composite,bool plainDepth=false);
+    void runLighting(int slot,const float projection[4]);
     // v150: the scene's render size (rw x rh, 16:9; the output stays Width x Height). Below the output
     // the scene is drawn into `scene` and scaled onto the swapchain image at the frame's end, the menu's
     // screen draws (order >= MenuOrder) after it at the output's size.
@@ -292,6 +332,10 @@ class DekoBackend final : public Backend {
     std::unique_ptr<Shader> postFragmentShader;
     // v164: post.frag specialised: FXAA on (no bicubic path), and no option on (one tap). CELOSIA_DIAG_NO_POST_VARIANTS=1 reverts.
     std::unique_ptr<Shader> postFxShader,postPlainShader;bool postVariants=true;
+    std::unique_ptr<Shader> postFsrShader; // v226: FSR 1; v228: the post pass with RCAS reading EASU's target at 1:1
+    std::unique_ptr<Shader> fsrEasuShader; // v228: renut's EASU (packed halves; renut's patched uam)
+    std::shared_ptr<Image> fsrOut;uint32_t fsrOutSlot=DescriptorSlots::None,fsrOutW=0,fsrOutH=0;bool fsrFailed=false; // v228
+    std::unique_ptr<Shader> crtShader; // v195: the CRT filter's last pass (crt.frag.glsl), null if it failed to load
     // v160: the hard shadow resolve's trivial early-test fragment; the post as a compute pass into postOut
     // (copied onto the target) when the scene is the output's size. CELOSIA_DIAG_NO_SOLID_RESOLVE=1 /
     // CELOSIA_DIAG_NO_COMPUTE_POST=1 revert each.
@@ -304,8 +348,8 @@ class DekoBackend final : public Backend {
     std::unique_ptr<Shader> bloomChainShader,bloomCompShader;bool bloomSplit=true;
     std::shared_ptr<Image> postOut;uint32_t postOutSlot=DescriptorSlots::None,postOutTexSlot=DescriptorSlots::None;bool blitCopies=true;std::shared_ptr<Buffer> postConstants;
     bool solidResolve=true,computePost=false; // v162: compute post off (v160/v161: +4.5 ms)
-    void bindSamples(bool multi);
-    bool samplesBound=false;int boundSamplesMulti=0;
+    void bindSamples(bool multi,bool coverage=false);
+    static inline thread_local bool samplesBound=false;static inline thread_local int boundSamplesMulti=0; // v229: 3 = multisampled, coverage unknown
     void resolveMask();
     void postQuad(const DkImage &target,uint32_t directSlot=DescriptorSlots::None);
     uint32_t lastBgNeverPass=0; // v170a (CELOSIA_DIAG_NO_BGNEVER170=1: off)
@@ -360,6 +404,9 @@ class DekoBackend final : public Backend {
     // v157: passthrough while the game reaches the mode's rate by itself (frame generation only below it).
     std::atomic<uint32_t> fgHeldFrames{0}; // v173: frames held (not shown) while frame generation is on
     bool fgPassthrough=true;uint32_t fgSlow=0,fgFast=0;uint64_t fgPassLast=0,fgLsfgNs=0;
+    // v190b: v179's "frame with a scene" rule as a member (sceneNow), and frame generation paused while there is
+    // none (fgLoadPause: loading screens shown at every refresh with LSFG on too).
+    bool sceneNow=true,fgLoadPause=false;
     double fgRealEma=0;uint64_t fgShownStart=0,fgStageSum[4]{};uint32_t fgShownCount=0,fgStageCount=0;
     bool scaled() const{return separate;}
     const DkImage &maskImage() const{return bloomMaskMs?bloomMaskMs->image:bloomMask->image;}
@@ -368,6 +415,7 @@ class DekoBackend final : public Backend {
     std::unique_ptr<Shader> bloomFragmentShader;
     uint32_t lastBloomRuns=0;
     void runBloom(int slot);
+    void runSmaa(); // v194
     bool makeScreenCopy(int slot,uint32_t use=1); // v176 (v178: use 1 haze, 2 refraction)
     bool drawMirror(int slot,const std::vector<Draw> &all); // v178
     uint32_t sceneReadSlot(int slot); // v177: the picture so far as a texture (scene, resolved or output)
@@ -387,7 +435,7 @@ class DekoBackend final : public Backend {
     uint64_t lastHeavyFrame=0;
     uint32_t bgColourSlot=DescriptorSlots::None,bgSmallSlot=DescriptorSlots::None;
     std::unique_ptr<Shader> skyFragmentShader;
-    bool skyImageEnabled=true,skyActive=false,inBackgroundPass=false;
+    bool skyImageEnabled=true;static inline thread_local bool skyActive=false,inBackgroundPass=false; // v229: per thread
     uint32_t lastSkyImage=0,lastBgFogged=0,lastBgNear=0,lastBgTarget=0;
     // CELOSIA_DIAG_HEAVY_MS=N (development diagnosis only): the first 3 frames whose GPU time
     // exceeds N ms are captured (native-frame-*.ppm) with a per-draw list (native-frame-*.csv).
@@ -409,12 +457,12 @@ class DekoBackend final : public Backend {
     uint32_t lastFailureActions[4]{},lastFailureBlend[4]{},lastFailureRefs[4]{};
     // Sampled-frame screen coverage upper bounds (screen multiples) by pass kind.
     struct CoverageSample{uint32_t frame=0;float opaque=0,generic=0,failure=0,backdrop=0,shadow=0;uint32_t fullScreenDraws=0;} lastCoverage;
-    int boundDepth=-1,boundMask=-1,boundBlend=-1;
-    uint32_t boundHandle=0; // 0 is never a bound handle: slot 0 with clamp 0 is dummy/none state reset
+    static inline thread_local int boundDepth=-1,boundMask=-1,boundBlend=-1; // v229: per recording thread
+    static inline thread_local uint32_t boundHandle=0; // 0 is never a bound handle: slot 0 with clamp 0 is dummy/none state reset
     // Bound fragment shader: 0 generic, 1 opaque (no discard), 2 generic with early fragment tests.
-    int boundFragment=0;
+    static inline thread_local int boundFragment=0;
     // v124: the native vertex shader is bound (every bind site but the shadow volumes, which restore it)
-    bool nativeVertexBound=false;
+    static inline thread_local bool nativeVertexBound=false;
     uint64_t frameSortNs=0; // v124: the draw sort this frame
     // v126: faint triangles removed (CELOSIA_DIAG_NO_FAINT_CULL=1 reverts)
     bool faintCull=true;uint32_t lastFaintDraws=0,lastFaintPartial=0,lastFaintTriangles=0;
@@ -444,11 +492,11 @@ class DekoBackend final : public Backend {
     std::vector<uint32_t> keepScratch;
     std::vector<uint64_t> sortKeys; // v125: (order << 32 | index) of each draw
     std::vector<Draw> sortedDraws;  // v125: the draws in order (storage kept between frames)
-    bool boundHandleValid=false;
-    DkGpuAddr boundImages=0;
+    static inline thread_local bool boundHandleValid=false;
+    static inline thread_local DkGpuAddr boundImages=0;
     void bindTexture(const Texture &, uint8_t clamp);
     // v166: the vertex format bound (0 Vertex, 1 PackedVertex, 2 ClipVertex; -1 unknown, each list's start).
-    int vtxFormat=-1;bool packNormals=true;uint64_t packedMeshes=0,floatMeshes=0;
+    static inline thread_local int vtxFormat=-1;bool packNormals=true;uint64_t packedMeshes=0,floatMeshes=0;
     void bindVtxFormat(int format);
     // v166: tiled caching (the GPU keeps each screen tile's colour / depth in L2 while it is drawn), flushed
     // before anything reads the targets outside the 3D pipeline. v167: off unless CELOSIA_DIAG_TILED_CACHE=1.
@@ -458,7 +506,7 @@ class DekoBackend final : public Backend {
     DkCmdList tcFinish(){tcFlush();const DkCmdList list=dkCmdBufFinishList(commands);if(tiledCache)dkCmdBufTiledCacheOp(commands,DkTiledCacheOp_Enable);return list;}
     // v165: the uniform block's rows as the GPU holds them (this command list's pushes so far); only the rows
     // that differ are pushed. Invalid at each command list's start. CELOSIA_DIAG_NO_PUSH165=1: every row always.
-    Material pushedMaterial{};bool pushedValid=false,pushDelta=true;uint64_t pushRowsSent=0,pushRowsAll=0;
+    static inline thread_local Material pushedMaterial{};static inline thread_local bool pushedValid=false;bool pushDelta=true;uint64_t pushRowsSent=0,pushRowsAll=0;
     void pushMaterial(const Material &material);
     uint32_t submittedFrames = 0, diagnosticCaptureFrame = 0, diagnosticCaptureInterval = 0;
     std::shared_ptr<Buffer> latestCapture;
@@ -467,6 +515,51 @@ class DekoBackend final : public Backend {
     std::shared_ptr<Buffer> vertexStorage(size_t, uint32_t &, bool);
     static void addCommandMemory(void *, DkCmdBuf, size_t);
     void startCommands(Frame &);
+    // v229: the helper thread recording a run of plain scene draws into its own command list (render.cpp).
+    struct RecCaches{int depth,mask,blend,fragment,samplesMulti,vtx;bool vertexBound,handleValid,samplesBound,pushedValid;uint32_t handle;DkGpuAddr images;Material pushed;};
+    static RecCaches saveCaches();
+    static void loadCaches(const RecCaches &);
+    struct HelperJob{const std::vector<Draw> *draws=nullptr;std::size_t from=0,to=0;const void *prepass=nullptr;bool sky=false;int samplesMulti=0;
+        DkCmdList list=0;RecCaches out{};bool done=false;uint64_t postNs=0,startNs=0,endNs=0,emitNs=0;
+};
+    HelperJob helperJob;bool helperBusy=false,helperStarted=false,helperFailed=false,helperStop=false;Thread helperThread{};
+    std::mutex helperMutex;std::condition_variable helperWake,helperDone;
+    std::array<std::shared_ptr<Buffer>,Frames> helperBlocks; // per frame slot (reused once its fence has passed)
+    std::array<std::shared_ptr<Buffer>,Frames> helperSpare;  // its spare, for an underestimated run
+    Frame *helperFrame=nullptr;bool helperSpareUsed=false;
+    // v233 switches (diag-env, =1 turns one off): CELOSIA_DIAG_NO_BALANCE232 (the helper's share of the draw loop by the
+    // draws actually recorded), CELOSIA_DIAG_NO_FASTDRAW232 (draw(): the draw built in its place in the list, no copy).
+    // v232's ordered list, parallel preparation and lookup cache were slower (the user's runs): removed.
+    bool balance232=true,fastDraw232=true;
+    // v232 timers (ns summed over heavy frames): 0 draw() checks, 1 lookups, 2 build
+    uint64_t t232[3]{};uint64_t drawCalls232=0;
+    // v234 (the colossi's grey eyes): CELOSIA_DIAG_EYES234 logs the glow layer's draws and the additive ones (texture, its
+    // mean colour, the vertex colour, the glow's tint) every 600 frames; CELOSIA_DIAG_NO_SIGILHALF234 adds them at full
+    // colour (v179 halved the glow layer's additive draws)
+    bool eyes234=false,noSigilHalf234=false,eyes235=false,tint237=false,glowNoDepth241=false;
+    struct Eyes234{uint32_t draws=0;uint16_t w=0,h=0;uint32_t order=0;uint8_t blend=0,replaced=0,half=0,screen=0;uint8_t tex[3]{},vtx[4]{};
+        uint8_t lit=0,fresnel=0,mask=0,texMaxA=0;float opacity=1;float lights[16]{};uint16_t alphaTest=0;}; // v235: lit, its light colours (light[16..31]), write mask
+    std::mutex eyesMutex234;std::unordered_map<uint64_t,Eyes234> eyesSeen234;
+    static void meanVertexColour234(Mesh &m,const Vertex *v,uint32_t n){
+        uint64_t c[4]{};for(uint32_t i=0;i<n;++i){c[0]+=v[i].r;c[1]+=v[i].g;c[2]+=v[i].b;c[3]+=v[i].a;}
+        if(n)for(int k=0;k<4;++k)m.diagVtx[k]=uint8_t(c[k]/n);
+    }
+    uint64_t frameT232[3]{},frameDrawCalls232=0; // v232: this frame's draw() parts (ticks)
+    bool parallelEnabled=true;std::size_t parallelMin=1200,prepassMaxDraws=2500; // v229 (CELOSIA_DIAG_NO_PARALLEL229, CELOSIA_DIAG_PREPASS_MAX229)
+    uint64_t lastParallelDraws=0,parallelFrames=0,parallelFallbacks=0,prepassSkipped=0;
+    // v230 diagnosis: the render thread's record span on frames of parallelMin+ draws (ns, summed): 0 before the loop,
+    // 1 loop up to the split (or all of it), 2 waiting for the helper, 3 loop after the split, 4 after the loop; 5 the helper's
+    // recording, 6 its start latency; t230n frames, t230h helper runs
+    uint64_t t230[7]{};uint32_t t230n=0,t230h=0;uint64_t loopEnd230=0;
+    static inline thread_local uint64_t emitNs230=0,emitCalls230=0; // v230: time inside emitDraw (per thread)
+    uint64_t emitMain230=0,emitHelper230=0,emitCallsMain230=0;
+    // v231 diagnosis: the steps before the draw loop (ns summed over heavy frames): 0 sort, 1 always-pass scan, 2 cullFaint,
+    // 3 clipToTexture, 4 splitAlphaTest, 5 never-pass scan, 6 sky background pass, 7 pre-pass, 8 effect / tail / light scans
+    uint64_t t231[9]{};uint64_t bgDraws231=0;
+    bool startHelper();
+    void helperRun();
+    void helperRecord(HelperJob &job);
+    static void addHelperMemory(void *, DkCmdBuf, size_t);
     void emitUploads(const std::vector<Upload> &);
     void emitDraw(const Draw &, bool failurePass = false, bool farBackdrop = false);
     void emitDepthOnly(const Draw &);

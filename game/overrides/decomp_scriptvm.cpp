@@ -42,6 +42,11 @@
 
 #include <cstring>
 
+namespace fp197 // v197 first person (decomp_firstperson197.cpp): the title flows noted
+{
+    void noteFlow(uint32_t ra);
+}
+
 namespace char104 // round 104 (decomp_char104.cpp)
 {
     bool postDone(uint32_t obj);
@@ -317,6 +322,7 @@ namespace decomp_scriptvm
     // then the frame end as a tail jump with a0 = it.
     void scrRun(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        fp197::noteFlow(GPR_U32(ctx, 31)); // v197: which flow ends its frame (the title's: no first person)
         if (!sotc_decomp::scriptVmOn())
             return fallback(kScrRun, rdram, ctx, runtime);
         if (ctx->pc != kScrRun)

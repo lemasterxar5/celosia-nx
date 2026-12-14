@@ -24,6 +24,8 @@ struct Settings {
     // sharpening 0..3, texture detail (mip bias 0, -0.5, -1), upscaling filter (0 bilinear, 1 bicubic),
     // debanding (a fine dither on the final picture).
     std::atomic<int> antiAliasing{0}, sharpen{0}, textureDetail{0}, upscaleFilter{0};
+    std::atomic<bool> smaa{false}; // v194: SMAA 1x on the resolved scene (deko3d runSmaa), with or without MSAA
+    std::atomic<int> crt{0}; // v195: CRT filter (0 off, 1 light, 2 strong) as the last pass (deko3d crt.frag.glsl)
     std::atomic<bool> deband{false};
     std::atomic<bool> msaaFailed{false};
     // v153: frame generation (LSFG): 0 off, 1 = 60 (30 x 2), 2 = 90 (45 x 2), 3 = 120 (60 x 2); flow quality
@@ -45,6 +47,8 @@ struct Settings {
     std::atomic<bool> reflections{true}, refraction{true}; // v178: the water's mirror and refraction
     std::atomic<bool> glow{true}, depthOfField{true}; // v177: the glow composite, the depth of field     // v176: the screen copies (heat haze, underwater ripple)
     std::atomic<bool> skyImage{true};     // the sky / far scenery as a background image (PS2's zFog)
+    std::atomic<bool> lightAO{true}, lightBounce{true}, lightSSR{true}; // v210: the lighting's parts (Menu > Separate effects)
+    std::atomic<bool> lighting{false};    // v191: RTX-like lighting (ambient occlusion, bounced light, screen reflections)
     // v167: the texture pack (Panda Venom, PCSX2 format, sdmc:/switch/celosia_nx/textures/pandavenom/): on/off
     // (hot); the files found (-1 not looked yet), textures replaced so far and their GPU megabytes (menu).
     std::atomic<bool> texturePack{false};
@@ -57,7 +61,33 @@ struct Settings {
     // turned on (bit i: sotc_cheats's cheat i), hot.
     std::atomic<bool> motionBlur{true};
     std::atomic<uint32_t> cheats{0};
+    std::atomic<bool> hardMode{false};
+    // v209 (the user's picks 2026-12-12): Graphics > field of view (index: 0 the game's, 1..4 wider, 5..6 narrower;
+    // sotc_extras.cpp) and aspect (0 16:9: the game's own widescreen option, 1 4:3 with black bars at the sides);
+    // Extras > one hit (any damage kills); Cheats > colossi with half health (each hit counts twice).
+    std::atomic<int> fov{0};
+    std::atomic<bool> aspect43{false};
+    // v211 (the user's 5 quality picks): colour grading (0 PS2, 1 cinematic, 2 vivid), soft cut-out edges (alpha to
+    // coverage with MSAA), sharp character shadows, light shafts (0 PS2, 1 dense, 2 volumetric), denser fur (0..2).
+    std::atomic<int> colourGrade{0};
+    std::atomic<int> contrast{0}; // v226: Graphics > Contrast (-3 .. +3, 0 original)
+    std::atomic<bool> alphaCoverage{false}, sharpShadows{false};
+    std::atomic<bool> foliageAniso{true}; // v224: anisotropic filtering on cut-out foliage (Graphics > advanced)
+    std::atomic<int> lightShafts{0}, furDensity{0};
+    std::atomic<bool> oneHit{false}, bossHalf{false};
+    std::atomic<bool> agroNear{false}; // v212: Extras > Agro always near (sotc_extras.cpp)
+    std::atomic<bool> mirror{false}; // v212: Extras > mirror mode (deko3d backend draw, raylib_input_audio)
+    std::atomic<bool> agroFast{false}; // v211: Cheats > Agro x2 (sotc_extras.cpp)
+    std::atomic<bool> slowMotion{false}; // v210: Cheats > slow motion (L3 turns it on / off; sotc_extras.cpp)
+    std::atomic<uint32_t> memcardSaves{0}; // v194: memory card writes to the game's save files (sceMcWrite, icon.sys left out)
+    std::atomic<int> gameLanguage{0}; // v193: the game's text (menu order: English, French, German, Spanish, Italian; sotc_lang.cpp), hot // v192: Extras > hard mode (sotc_hard.cpp), hot
     std::atomic<bool> gpuBoost{false}; // v173s: GPU 460.8 MHz (LSFG / HD textures / PS3 quality preset)
+    // v197: first person (Extras): on, the eye height (0 low .. 2 high), the right stick it looks with (after the
+    // menu's inversion), and whether the eye is applied now (decomp_firstperson197.cpp).
+    std::atomic<bool> firstPerson{false}, fpApplied{false};
+    std::atomic<int> fpEye{1};
+    std::atomic<float> fpLookX{0.0f}, fpLookY{0.0f};
+    std::atomic<bool> invertCameraX{false}, invertCameraY{false}; // v196: the right stick's axes inverted for the game (menu "invertx" / "inverty")
     std::atomic<bool> swapFaceButtons{false}; // v173r: the game sees A<->B and X<->Y swapped (menu "swapbuttons")
     std::atomic<bool> boost4{false}; // v170: the 4-core boost (menu; native_renderer threads::setBoost4 each frame)
     std::atomic<int> texturePackFiles{-1};

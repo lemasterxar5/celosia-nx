@@ -167,8 +167,8 @@ States saved with older builds still load in newer ones.
   - *Same as the menu* uses the menu's language (English for Portuguese).
   - Each part changes the next time it loads (an area, a menu, a scene). Restart the game to change everything at
     once.
-  - Needs the language pack (`/switch/celosia_nx/assets/LANG.PAK`), made from the European disc. Without it the game
-    stays in English.
+  - Needs the language pack (`/switch/celosia_nx/assets/LANG.PAK`), which the installer builds from your European
+    disc (piece IV). Without it the game stays in English.
 - **Switch button layout**: swaps A with B and X with Y in the game, so you confirm with A as on the Switch. The menu
   and photo mode keep their own buttons.
 - **Invert camera X axis**: moving the right stick left or right turns the camera the other way.
@@ -192,13 +192,18 @@ nothing is uploaded anywhere.
      Switch right on the page, with the same tools the port uses.
    - **Panda Venom textures**: the folder of the extracted pack. If it contains the optional PlayStation or Xbox
      button sets, you can choose one.
+   - **Language pack**: your European Shadow of the Colossus ISO (SCES-53326). The page takes the game's French,
+     Spanish, German and Italian text from it, fits it to the NTSC-U game and adds it to the game's folder
+     (`assets/LANG.PAK` and `assets/LANG.SKIP`). It needs the game disc too, and nothing else: the game language is
+     then chosen in the Menu tab.
 3. Press **Create ZIP** and choose where to save it. The page writes the ZIP to that place; it does not appear as a
    browser download.
 4. Extract the ZIP to the root of your microSD. Everything goes into `switch/celosia_nx/`. If the folder already
    exists, accept merging.
 5. Launch `celosia_nx.nro` from the homebrew menu through a game (application mode), not from the album.
 
-The port itself (`celosia_nx.nro`) is always included in the ZIP. A full ZIP with the game is about 3.7 GB.
+The port itself (`celosia_nx.nro`) is always included in the ZIP. A ZIP with every piece is about 4.6 GB (3.7 GB
+without the language pack).
 
 ## Performance
 

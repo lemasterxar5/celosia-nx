@@ -80,7 +80,7 @@ section > .envoltura > h2 { font-size: 1.9rem; color: var(--luz); margin: 0 0 .4
 .dato b { display: block; font-size: .75rem; color: var(--ocre); text-transform: uppercase; letter-spacing: .12em; }
 
 /* instalador */
-.piezas { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.2rem; }
+.piezas { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1.2rem; }
 .pieza { display: flex; flex-direction: column; gap: .8rem; position: relative; }
 .pieza .num { position: absolute; top: 1rem; right: 1.2rem; font-family: "Cinzel", serif; font-size: 2rem; color: rgba(224, 194, 122, .2); }
 .pieza h3 { margin: 0; color: var(--oro); font-size: 1.15rem; }

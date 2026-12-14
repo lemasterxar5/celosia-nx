@@ -1,8 +1,8 @@
-// celosia nx — installer (lemasterxar5). Three optional, independent pieces -> one ZIP.
+// celosia nx — installer (lemasterxar5). Four optional pieces -> one ZIP.
 'use strict';
 
 const RAIZ = 'switch/celosia_nx/';
-const estado = { iso: null, lsfg: null, tex: null };
+const estado = { iso: null, lsfg: null, tex: null, idioma: null };
 let trabajando = false, cancelado = false;
 
 const $ = id => document.getElementById(id);
@@ -12,7 +12,7 @@ function pintarEstado(clave, texto, clase) {
   const e = $('estado-' + clave);
   e.textContent = texto; e.className = 'estado' + (clase ? ' ' + clase : '');
   $('pieza-' + clave).classList.toggle('lista', !!estado[clave]);
-  document.querySelector('[data-quitar="' + clave + '"]').hidden = !estado[clave];
+  document.querySelector('[data-quitar="' + clave + '"]').hidden = !(estado[clave] || (clave === 'idioma' && europea));
   pintarResumen();
 }
 // The port itself (app/celosia-nx-nro.js): always in the ZIP when this copy of the page carries it.
@@ -24,7 +24,7 @@ function bytesNro() {
 }
 function pintarResumen() {
   const r = $('resumen'); r.textContent = '';
-  const piezas = [['iso', 'Game'], ['lsfg', 'LSFG'], ['tex', 'Panda Venom']];
+  const piezas = [['iso', 'Game'], ['lsfg', 'LSFG'], ['tex', 'Panda Venom'], ['idioma', 'Languages']];
   let total = NRO ? NRO.size : 0, alguna = !!NRO;
   if (NRO) {
     const c = document.createElement('span');
@@ -47,6 +47,7 @@ function puedeGuardar() { return typeof window.showSaveFilePicker === 'function'
 async function elegirIso(file) {
   estado.iso = null;
   pintarEstado('iso', 'Checking ' + file.name + '…', 'trabajando');
+  armarIdioma();
   try {
     const v = await isoVerify(file, paso => pintarEstado('iso', paso, 'trabajando'));
     estado.iso = { file, list: v.list, bytes: v.bytes };
@@ -55,6 +56,7 @@ async function elegirIso(file) {
   } catch (e) {
     pintarEstado('iso', e.message, 'error');
   }
+  armarIdioma();
 }
 
 // --- II. Lossless.dll -> LSFG shader cache -------------------------------------------------------
@@ -172,10 +174,44 @@ function armarTexturas() {
   pintarEstado('tex', archivos.length + ' textures, ' + tam(bytes) + (notas.length ? ' (' + notas.join(', ') + ')' : '') + '.', 'ok');
 }
 
+// --- IV. Language pack ------------------------------------------------------------------------------
+// js/langpack.js builds LANG.PAK (the same file as tools/switch/make-lang-pack.py) from the European disc and the
+// NTSC-U one of piece I; LANG.SKIP, beside it, keeps the boot's language choice in English, as the port expects.
+let europea = null, turnoIdioma = 0;
+async function elegirEuropea(file) {
+  europea = null; estado.idioma = null;
+  pintarEstado('idioma', 'Checking ' + file.name + '…', 'trabajando');
+  try {
+    europea = { file, partes: await langVerifyPal(file, paso => pintarEstado('idioma', paso, 'trabajando')) };
+  } catch (e) {
+    pintarEstado('idioma', e.message, 'error');
+    return;
+  }
+  armarIdioma();
+}
+async function armarIdioma() {
+  const turno = ++turnoIdioma;
+  estado.idioma = null;
+  if (!europea) { pintarEstado('idioma', 'Not chosen.'); return; }
+  const nico = estado.iso && estado.iso.list.find(f => f.name === 'NICO.DAT');
+  if (!nico) { pintarEstado('idioma', 'European disc verified. Choose the game disc (I) too: the pack is built from both.', 'trabajando'); return; }
+  try {
+    const plan = await langPlan(estado.iso.file, nico, europea.file, europea.partes, f => {
+      if (turno === turnoIdioma) pintarEstado('idioma', 'Building the language pack… ' + Math.round(100 * f) + ' %', 'trabajando');
+    });
+    if (turno !== turnoIdioma) return;
+    const skip = new TextEncoder().encode(LANG_SKIP_TEXT);
+    estado.idioma = { plan, skip, bytes: plan.size + skip.length };
+    pintarEstado('idioma', 'Language pack ready: French, Spanish, German and Italian, ' + tam(plan.size) + '.', 'ok');
+  } catch (e) {
+    if (turno === turnoIdioma) pintarEstado('idioma', 'Could not build the pack: ' + e.message, 'error');
+  }
+}
+
 // --- ZIP ----------------------------------------------------------------------------------------
 async function crearZip() {
-  const partes = ['iso', 'lsfg', 'tex'].filter(k => estado[k]);
-  const sufijo = partes.length === 3 ? 'full' : partes.length ? partes.map(k => ({ iso: 'game', lsfg: 'lsfg', tex: 'pandavenom' })[k]).join('+') : 'app';
+  const partes = ['iso', 'lsfg', 'tex', 'idioma'].filter(k => estado[k]);
+  const sufijo = partes.length === 4 ? 'full' : partes.length ? partes.map(k => ({ iso: 'game', lsfg: 'lsfg', tex: 'pandavenom', idioma: 'languages' })[k]).join('+') : 'app';
   let destino;
   try {
     destino = await showSaveFilePicker({ suggestedName: 'celosia_nx-' + sufijo + '.zip',
@@ -207,6 +243,11 @@ async function crearZip() {
         fueraSiCancelado();
         await zip.addFile(RAIZ + 'assets/' + f.name, iso.slice(f.offset, f.offset + f.length), avanzar, () => cancelado);
       }
+    }
+    if (estado.idioma) {
+      $('texto-progreso').textContent = 'Building the language pack…';
+      await zip.add(RAIZ + 'assets/LANG.PAK', estado.idioma.plan.size, langChunks(estado.idioma.plan, () => cancelado), avanzar);
+      await zip.addBytes(RAIZ + 'assets/LANG.SKIP', estado.idioma.skip, avanzar);
     }
     if (estado.lsfg) {
       $('texto-progreso').textContent = 'Adding the LSFG shaders…';
@@ -253,12 +294,15 @@ document.addEventListener('pointerdown', () => { if (musicaQuerida && audio.paus
 document.querySelectorAll('[data-para]').forEach(b => b.addEventListener('click', () => { if (!trabajando) $(b.dataset.para).click(); }));
 $('entrada-iso').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) elegirIso(f); });
 $('entrada-lsfg').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) elegirDll(f); });
+$('entrada-idioma').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) elegirEuropea(f); });
 $('entrada-tex').addEventListener('change', e => { const l = [...e.target.files]; e.target.value = ''; if (l.length) elegirTexturas(l); });
 document.querySelectorAll('[data-quitar]').forEach(b => b.addEventListener('click', () => {
   if (trabajando) return;
   const k = b.dataset.quitar; estado[k] = null;
   if (k === 'lsfg' && trabajador) { trabajador.terminate(); trabajador = null; }
+  if (k === 'idioma') { europea = null; turnoIdioma++; }
   pintarEstado(k, 'Not chosen.');
+  if (k === 'iso') armarIdioma();
 }));
 $('estilo-botones').addEventListener('change', () => { if (texturasElegidas && !trabajando) armarTexturas(); });
 $('crear').addEventListener('click', crearZip);

@@ -52,8 +52,8 @@
       <div class="tarjeta">
         <h3>Added</h3>
         <ul>
-          <li>The menu in French, German and Italian, and the game's own text in French, German, Spanish and Italian
-            (needs the language pack made from the European disc).</li>
+          <li>The menu in French, German and Italian, and the game's own text in French, German, Spanish and Italian.
+            The installer builds the language pack from your European disc (piece IV).</li>
           <li>Two presets: <b>Remaster mode</b> and <b>PS2 graphics</b>.</li>
           <li>Field of view, 4:3 aspect ratio and contrast.</li>
           <li>Frame generation at 120 FPS (60 x2).</li>
@@ -148,6 +148,19 @@
           <div class="estado" id="estado-tex">Not chosen.</div>
           <button class="quitar" data-quitar="tex" hidden>Remove</button>
         </div>
+
+        <div class="tarjeta pieza" id="pieza-idioma">
+          <span class="num">IV</span>
+          <span class="opcional">Optional</span>
+          <h3>Language pack</h3>
+          <p class="que">Your European Shadow of the Colossus ISO (SCES-53326). The game's text in French, Spanish, German
+             and Italian is built from it here and added to the game's folder. Needs the game disc (I).</p>
+          <div class="destino">switch/celosia_nx/assets/LANG.PAK</div>
+          <input type="file" id="entrada-idioma" accept=".iso" hidden>
+          <button class="boton secundario" data-para="entrada-idioma">Choose European ISO…</button>
+          <div class="estado" id="estado-idioma">Not chosen.</div>
+          <button class="quitar" data-quitar="idioma" hidden>Remove</button>
+        </div>
       </div>
 
       <div class="tarjeta empaquetar">
@@ -173,7 +186,7 @@
         <div class="tarjeta paso"><h3>Copy it to the microSD</h3><p>Extract the ZIP to the root of the microSD. Its contents
           already sit inside <code>switch/celosia_nx/</code>; if the folder exists, accept merging.</p></div>
         <div class="tarjeta paso"><h3>Launch celosia nx</h3><p>Start <code>celosia_nx.nro</code> from the homebrew menu through a
-          game (application mode). LSFG and Panda Venom are turned on in the settings menu.</p></div>
+          game (application mode). LSFG, Panda Venom and the language are chosen in the settings menu.</p></div>
       </div>
     </div>
   </section>
@@ -183,14 +196,18 @@
       <h2>FAQ</h2>
       <details><summary>Are my ISO or my DLL uploaded to a server?</summary>
         <p>No. The page reads the files inside your own browser and writes the ZIP to your disk. There is no server to receive them.</p></details>
-      <details><summary>Do I need all three pieces?</summary>
+      <details><summary>Do I need all four pieces?</summary>
         <p>No. Each one is independent. You can make a ZIP with just the textures, just LSFG or just the game, and add the rest
            later with another ZIP: they merge into the same folder.</p></details>
       <details><summary>Which browser do I need?</summary>
-        <p>Chrome or Edge on a computer. They can save a large file straight to disk (the ZIP with the game is about 2.7 GB).</p></details>
+        <p>Chrome or Edge on a computer. They can save a large file straight to disk (the ZIP with every piece is about 4.6 GB).</p></details>
       <details><summary>Why does it ask for my own Lossless.dll?</summary>
         <p>The frame generation shaders belong to Lossless Scaling and cannot be redistributed. The installer converts them from
            your purchased copy, with the same tool and settings the port uses.</p></details>
+      <details><summary>Why does the language pack need the European disc?</summary>
+        <p>The NTSC-U disc only has the game's text in English. The other languages come from the European disc: the
+           installer takes them from your own copy and fits them to the NTSC-U game. The language is chosen in the
+           Menu tab of the settings menu.</p></details>
       <details><summary>My ISO fails the check.</summary>
         <p>The port needs the NTSC-U edition (SCUS-97472). Other regions and modified ISOs are not supported.</p></details>
     </div>
@@ -224,6 +241,7 @@
 <script src="wasm/lsfgprep-bundle.js"></script>
 <script src="js/iso9660.js"></script>
 <script src="js/zip.js"></script>
+<script src="js/langpack.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>
